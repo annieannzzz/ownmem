@@ -12,7 +12,7 @@
   4. Responses 格式（Codex wire_api）✓
   5. 审计流水里有 proxy_inject / recall_blocked 事件
   6. 注入位置：记忆追加在 harness 系统提示之后（权威性低于 agent 自身指令）
-  7. 对话指纹：不带会话头的两段对话自动分成两个会话记账
+  7. 显式会话 ID 隔离；缺少会话身份时转发原请求
   8. health 端点：/ownmem/health 本地可达且报活跃记忆数
   9. 上游无路径时：客户端的 /v1 前缀不被剥掉（否则上游 404）
  10. fail-open：记忆库打不开时，请求照常转发到上游（网关不成为单点故障）

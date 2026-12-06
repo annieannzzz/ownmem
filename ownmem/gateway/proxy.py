@@ -368,7 +368,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 sys.stderr.write(f"[gateway] 复用的上游连接已断开，换新连接重试一次：{exc!r}\n")
                 continue
             # 请求已发出：从这里起不再重试（POST 可能已被上游计费）
-            return conn, conn.getresponse(), key
+            try:
+                return conn, conn.getresponse(), key
+            except (OSError, http.client.HTTPException):
+                conn.close()
+                raise
         raise RuntimeError("unreachable")
 
     def _relay(self, resp) -> bool:
@@ -396,7 +400,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return False  # 客户端提前断开，正常现象
-        return True
+        return resp.length in (None, 0) or self.command == "HEAD"
 
     def _bad_gateway(self, exc: Exception) -> None:
         """上游故障时返回规范 502 JSON，而不是裸断连打 traceback。"""
@@ -427,21 +431,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[gateway] 上游转发失败：{exc!r}\n")
             self._bad_gateway(exc)
             return
+        reuse = False
         try:
-            ok = self._relay(resp)
-        except Exception:
-            try:
+            reuse = self._relay(resp) and not resp.will_close
+        finally:
+            # Python 3.10 read1() can exhaust Content-Length without closing the response.
+            # Close the response wrapper so HTTPConnection can process its next response.
+            resp.close()
+            if reuse:
+                _pool_put(key, conn)
+            else:
                 conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        if ok and not resp.will_close:
-            _pool_put(key, conn)
-        else:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
 
     def do_POST(self):  # noqa: N802
         if not self._guard():

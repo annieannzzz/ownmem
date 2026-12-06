@@ -4,6 +4,11 @@ All notable changes are documented here. Format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-06
+
+- 修复 Python 3.10 网关在复用上游连接时偶发返回 502。
+- 修复 GitHub Release 工作流读取版本标签说明的方式。
+
 ## [0.9.0] - 2026-12-06
 
 ### 分类与跨 Agent 交接

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ownmem"
-version = "0.9.0"
+version = "0.9.1"
 description = "OwnMem — 你的 agent 的记忆，归你。可审计、可隐身、可抹除的 agent 记忆控制层"
 readme = "README.md"
 requires-python = ">=3.10"

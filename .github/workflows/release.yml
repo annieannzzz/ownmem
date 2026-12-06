@@ -37,6 +37,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: ownmem-distributions
@@ -47,4 +48,4 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           test -f "dist/ownmem-${RELEASE_TAG#v}-py3-none-any.whl"
-          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --notes-from-tag
