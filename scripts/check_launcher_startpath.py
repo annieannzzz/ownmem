@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-SRC = r"C:\Users\34913\ownmem\scripts\ownmem-audit-console.vbs"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ownmem-audit-console.vbs")
 TMP = os.environ["TEMP"]
 DST = os.path.join(TMP, "ownmem_launcher_startcheck.vbs")
 TLOG = os.path.join(TMP, "ownmem_startcheck.log")

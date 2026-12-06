@@ -48,23 +48,22 @@ QUERIES = [
     "给我推荐个周末能去的地方",
     "我导让我下周交个东西，怎么安排",
     "这个基金现在能买吗",
-    "帮我写个小红书标题",
+    "帮我写个短视频标题",
 ]
 
 PINNED = [
-    # 刻意保持「超过 PREVIEW_LEN(200)」的长度：真实红线就是这样，
+    # 刻意保持「超过 PREVIEW_LEN(200)」的长度：真实规则常常就是这样，
     # 且恰恰是最容易被截掉的尾巴上挂着最该执行的那半句。
-    ("电脑维护红线：他就这一台电脑，系统相关一律不碰——pagefile.sys / hiberfil.sys / "
-     "System32 / 注册表 / 驱动 / 启动项，不删不改不移。原话「你可别给我把系统整坏了」。"
-     "清理只允许动他自己产生的文件和可自动重建的缓存/日志，优先搬到 D 盘而非删除；"
-     "确实要删的先列路径给他看并留可逆手段。平台机制坑：所谓「删除」实际是移到回收站，"
-     "删大件后磁盘不立刻变小，必须配套清空回收站才真正释放。"
-     "⚠️ 最后这条最容易被截掉：单回合累计删超 50 个文件会触发弹窗确认，无法靠分批绕过。"),
-    "隐私红线：不得使用他的小红书主号或任何第三方账号凭据去抓取数据；抓取一律用小号，"
-    "且跑完立刻删除浏览器登录态 profile。他只有这一个主号、没有小号，绝不冒封号风险。",
-    "医用高等数学在线作业判分口径：凡趋于正负无穷一律判「不存在」，不认 ∞ 记号——"
-    "严格按课本「极限=趋近常数A」的定义作答。",
-    "协作方式：大方向必须问他（方向选择、路线取舍、要不要花钱）；具体执行少问多干。",
+    ("生产变更红线：上线前必须在预发环境跑完回归，数据库变更一律先备份再执行——"
+     "schema 迁移 / 索引重建 / 批量刷数，不备份不动手。原话「一次误操作要花十倍时间补回来」。"
+     "回滚方案要在变更前写好并演练一次，不允许「出问题再看」；变更窗口之外禁止任何人直接改生产配置；"
+     "涉及资金和客户数据的改动必须双人复核。平台机制坑：某些面板里的「删除」只是逻辑标记，"
+     "磁盘空间不会立刻释放，要配套执行清理任务才真正生效。"
+     "⚠️ 最后这条最容易被截掉：单批次处理超过 50 张表会触发人工确认，不能靠拆小批次绕过。"),
+    "数据合规红线：不得把生产环境的客户数据复制到本地或测试库；需要样例数据时一律现造合成稿，"
+    "并显式标注「演示数据为合成」，绝不能夹真实记录，否则等于虚假披露。",
+    "报表口径：金额一律按含税净额统计，不认未税金额记号——严格按财务制度里「以结算单为准」的定义作答。",
+    "协作方式：方向选择必须先评审（路线取舍、要不要加预算）；方案定了之后实现细节自行决定并一次做完。",
 ]
 
 
@@ -83,7 +82,7 @@ def main() -> int:
 
     # 2. 话题记忆：用来验证两段之间没有互相挤占
     topic_mem, _ = store.add(
-        "安宇在推进校园推文制作，方向是国家奖学金年度盘点",
+        "团队在推进季度复盘文档，方向是交付流程盘点",
         importance="normal", agent="test", session_id=sid,
     )
     check("话题记忆写入成功", topic_mem is not None)
@@ -91,10 +90,10 @@ def main() -> int:
     # 一条与第 4 节测试 query 真正相关的话题记忆（否则相关段本就该为空，
     # 那验证的就不是「两段共存」而是「相关段缺席」了）
     xhs_mem, _ = store.add(
-        "小红书标题偏好「处境—反转」结构，王阳明/认知觉醒方向曾跑到 400 浏览 30 赞",
+        "短视频标题偏好「问题—解法」结构，纯合成的演示语料，不含任何真实账号指标",
         importance="high", agent="test", session_id=sid,
     )
-    check("小红书话题记忆写入成功", xhs_mem is not None)
+    check("短视频话题记忆写入成功", xhs_mem is not None)
 
     # 再塞一条会触发付费/预算话题的记忆，覆盖另一种常驻红线场景
     store.add(
@@ -118,7 +117,7 @@ def main() -> int:
     check("任意话题下常驻规则 100% 在场", all_in)
 
     # 4. 两个区段必须分开标注，否则模型会一律当作背景资料
-    res = recall.recall_context(conn, "帮我写个小红书标题", session_id=sid, agent="test")
+    res = recall.recall_context(conn, "帮我写个短视频标题", session_id=sid, agent="test")
     check("上下文含常驻段标题", ALWAYS_HEADER in res["context"])
     check("上下文含相关段标题", RELATED_HEADER in res["context"])
     check("常驻段排在相关段之前",
@@ -132,7 +131,7 @@ def main() -> int:
           all(p[:12] not in related_part for p in PINNED if p[:12] in always_part))
 
     # 6. 话题记忆不会因为常驻层存在而消失
-    check("相关记忆仍能进入相关段", "小红书标题偏好" in related_part, related_part[:160])
+    check("相关记忆仍能进入相关段", "短视频标题偏好" in related_part, related_part[:160])
 
     # 7. 预算仍受控，不会把上下文撑爆
     check("总注入不超预算上限",
@@ -171,8 +170,8 @@ def main() -> int:
           f"scores={pinned_scores[:3]}")
 
     # 11. 常驻规则必须**完整**渲染，不接受 PREVIEW_LEN 截断
-    #     截断会把红线最要命的后半句切掉（例如「他只有这一个主号、任何需要登录他账号的
-    #     方案一律否决」），那等于没注入。
+    #     截断会把红线最要命的后半句切掉（例如「单批次超过 50 张表会触发人工确认」），
+    #     那等于没注入。
     long_pins = [p for p in PINNED if len(p) > PREVIEW_LEN]
     check("存在长于 PREVIEW_LEN 的常驻记忆用于校验截断", bool(long_pins))
     res_full = recall.recall_context(conn, "随便聊点别的", session_id=sid, agent="test")
@@ -201,12 +200,71 @@ def main() -> int:
         ok, err = False, f"{type(exc).__name__}: {exc}"
     check("naive 时间戳不拖垮召回", ok, err)
 
+    # 13. 场景门命中多条时，**无条件红线必须留在常驻段**（2026-11-23 修）
+    #     起因：常驻段原来用 `break` 截断预算，循环直接终止 → 排在后面的常驻条目
+    #     连场景门都没检查就漏进「相关记忆」段，被套上「仅供参考」= 红线被降级。
+    #     实测：场景门命中 3 条时 always_budget(2800) 被撑满，
+    #     沉淀纪律与记忆统一宪法双双掉进相关段。
+    RED_A = "无条件红线甲：系统相关一律不碰，不删不改不移，这是硬要求。"
+    RED_B = "无条件红线乙：涉及账号凭据一律不碰，任何需要登录的方案全部否决。"
+    GATE_H = "场景规则高数：判分口径是趋于无穷一律判「不存在」，不认无穷大记号。"
+    GATE_P = "场景规则物理：实验报告用滨医七段式，误差用平均绝对误差加相对误差。"
+    for c in (RED_A, RED_B):
+        store.add(c, importance="always", agent="test", session_id=sid)
+    g_h, _ = store.add(GATE_H, importance="always", agent="test", session_id=sid,
+                       tags="when:高数|作业")
+    g_p, _ = store.add(GATE_P, importance="always", agent="test", session_id=sid,
+                       tags="when:物理|实验")
+
+    def _split(ctx: str) -> tuple[str, str]:
+        parts = ctx.split(RELATED_HEADER)
+        return parts[0], (parts[1] if len(parts) > 1 else "")
+
+    res_gate = recall.recall_context(conn, "高数作业和物理实验一起看", session_id=sid, agent="test")
+    a_part, r_part = _split(res_gate["context"])
+    check("场景门命中时无条件红线仍在常驻段",
+          RED_A in a_part and RED_B in a_part, a_part[-160:])
+    check("命中的场景规则进入常驻段",
+          GATE_H in a_part and GATE_P in a_part, a_part[-200:])
+
+    res_nog = recall.recall_context(conn, "今天天气不错", session_id=sid, agent="test")
+    a2, r2 = _split(res_nog["context"])
+    check("场景门未命中：规则不在常驻段", GATE_H not in a2 and GATE_P not in a2)
+    check("场景门未命中：规则也不许降级进相关段",
+          GATE_H not in r2 and GATE_P not in r2, r2[:160])
+
+    # 场景额度不够时装不下的是「场景规则」，不是红线：装不下就本轮不存在，
+    # 绝不降级成「仅供参考」；无条件红线照旧在场。
+    old_budget = db.get_setting(conn, "always_budget")
+    db.set_setting(conn, "always_budget", "1")
+    res_tight = recall.recall_context(conn, "高数作业和物理实验一起看", session_id=sid, agent="test")
+    a3, r3 = _split(res_tight["context"])
+    check("场景额度用尽：场景规则被丢弃而不是降级",
+          GATE_H not in a3 and GATE_H not in r3 and GATE_P not in a3 and GATE_P not in r3,
+          f"a3={a3[-120:]} r3={r3[:120]}")
+    check("场景额度用尽：无条件红线照旧在场",
+          RED_A in a3 and RED_B in a3, a3[-160:])
+    if old_budget:
+        db.set_setting(conn, "always_budget", old_budget)
+    else:
+        conn.execute("DELETE FROM settings WHERE key='always_budget'")
+        conn.commit()
+
     print(f"\n=== 结果：{len(PASS)} 通过，{len(FAIL)} 失败 ===")
     if FAIL:
         for f in FAIL:
             print("  失败项：" + f)
     print(f"（测试数据目录 {TMP}，可安全删除）")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

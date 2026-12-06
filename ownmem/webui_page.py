@@ -488,7 +488,7 @@ try {
   <div class="rail-foot" id="side-foot">
     <div class="live"><i></i>本地服务 · v__VERSION__</div>
     <div class="path"></div>
-    <div class="keys"><span><kbd>/</kbd>搜索</span><span><kbd>1</kbd>–<kbd>6</kbd>切换</span></div>
+    <div class="keys"><span><kbd>/</kbd>搜索</span><span><kbd>1</kbd>–<kbd>7</kbd>切换</span></div>
   </div>
 </aside>
 
@@ -500,9 +500,13 @@ try {
       <p id="view-sub">记忆资产与运行状态</p>
     </div>
     <div class="vh-r">
-      <a class="btn btn-quiet" href="/api/export" download title="把整本账导出成 JSON">
+      <button class="btn btn-quiet" id="import-btn" title="从 JSON 备份合并导入（不覆盖已有记忆）">
+        <span data-icon="upload" data-size="13"></span><span>导入</span>
+      </button>
+      <input type="file" id="import-file" accept=".json,application/json" style="display:none">
+      <button class="btn btn-quiet" id="export-btn" title="把整本账导出成 JSON">
         <span data-icon="download" data-size="13"></span><span>导出</span>
-      </a>
+      </button>
       <button class="btn btn-icon btn-quiet" id="theme-btn" title="切换纸色" aria-label="切换主题"></button>
       <button class="btn btn-icon btn-quiet" id="refresh-btn" title="刷新" aria-label="刷新"></button>
       <button class="btn btn-danger btn-sm" id="stop-btn" title="停止审计台服务" aria-label="停止服务">
@@ -541,6 +545,7 @@ try {
     </section>
 
     <section class="view" id="view-memories">
+      <div class="bar" id="mem-categories" role="group" aria-label="用途分类"></div>
       <div class="bar">
         <div class="search">
           <span data-icon="search" data-size="13"></span>
@@ -560,12 +565,28 @@ try {
         <div class="sel-w"><select class="input sel" id="mem-agent" aria-label="来源筛选"></select></div>
         <span class="sp"></span>
         <span class="note" id="mem-count"></span>
+        <button class="btn btn-sm btn-quiet" data-action="mem-organize" aria-pressed="false">批量整理</button>
         <button class="btn btn-sm btn-quiet" data-action="mem-reset">清空</button>
+      </div>
+      <div class="bar" id="mem-bulk" style="display:none">
+        <span class="note" id="mem-selected"></span>
+        <label><input id="mem-select-page" type="checkbox"> 选择已加载条目</label>
+        <select id="mem-bulk-category" class="input sel" aria-label="移动到分类"></select>
+        <button class="btn btn-sm btn-primary" data-action="mem-move">移动</button>
       </div>
       <div class="rows" id="mem-list"></div>
     </section>
 
     <section class="view" id="view-audit">
+      <section class="sec">
+        <div class="sec-h">
+          <span class="eyebrow">逐轮召回</span>
+          <span class="sec-meta" id="recall-summary"></span>
+          <span class="sp"></span>
+          <button class="btn btn-sm btn-quiet" data-action="recall-preview">只读预览</button>
+        </div>
+        <div id="recall-turns"></div>
+      </section>
       <div class="bar">
         <button class="tg" id="audit-key" data-action="audit-key" aria-pressed="true"><i></i>只看有动作的</button>
         <div class="sel-w">
@@ -591,6 +612,7 @@ try {
         <span class="cnt" id="staged-cnt"></span>
         <span class="sp"></span>
         <button class="btn" data-action="staged" data-kind="discard">丢弃</button>
+        <select class="input sel" id="staged-category" aria-label="保存分类"></select>
         <button class="btn btn-primary" data-action="staged" data-kind="promote">保留进长期记忆</button>
       </div>
     </section>
@@ -615,6 +637,25 @@ try {
         <button class="btn btn-sm btn-quiet" data-action="sess-refresh">刷新</button>
       </div>
       <div id="sess-wrap"></div>
+    </section>
+
+    <section class="view" id="view-govern">
+      <section class="sec">
+        <div class="sec-h">
+          <span class="eyebrow">DUPLICATES · 存量重复体检</span>
+          <span class="sec-meta" id="dup-meta">只报告，由你裁决挂取代链</span>
+          <span class="sp"></span>
+          <button class="btn btn-sm btn-quiet" data-action="govern-refresh">刷新</button>
+        </div>
+        <div id="dup-list"></div>
+      </section>
+      <section class="sec">
+        <div class="sec-h">
+          <span class="eyebrow">DIGESTS · 会话沉淀</span>
+          <span class="sec-meta" id="dig-meta">每次会话结束留下的交接记录</span>
+        </div>
+        <div id="dig-list"></div>
+      </section>
     </section>
   </main>
 </div>
@@ -644,6 +685,7 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
 const ICONS = {
   search:'<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
   download:'<path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 21h14"/>',
+  upload:'<path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M5 21h14"/>',
   power:'<path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v9"/>',
   refresh:'<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>',
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"/>',
@@ -683,7 +725,8 @@ const VIEWS = [
   { id:'audit',    label:'审计流水', idx:'03', sub:'谁在什么时候动了记忆', key:'' },
   { id:'staged',   label:'待定区',   idx:'04', sub:'被拦下的内容，等你裁决', key:'' },
   { id:'trash',    label:'回收站',   idx:'05', sub:'删掉的还没真删',     key:'' },
-  { id:'sessions', label:'会话',     idx:'06', sub:'每次会话的读写账单',  key:'' }
+  { id:'sessions', label:'会话',     idx:'06', sub:'每次会话的读写账单',  key:'' },
+  { id:'govern',   label:'治理',     idx:'07', sub:'重复体检、取代链与会话沉淀', key:'' }
 ];
 const KIND = {
   conclusion:{ ch:'结', label:'结论' },
@@ -696,30 +739,32 @@ const VIEWS_CN = { normal:'全量', 'result-only':'只看结论', 'blind-review'
 const EV = {
   recall:['召回注入','read'], recall_blocked:['召回拦截','block'], proxy_inject:['网关注入','read'],
   write:['写入记忆','write'], write_blocked:['写入拦截','block'], write_triage_reject:['闸门丢弃','block'],
-  write_triage_stage:['闸门转待定','warn'], stage:['转入待定','warn'], promote:['挑选保存','write'],
-  supersede:['结论取代','write'], recur:['踩坑复发','warn'], kind_promote:['账本晋级','write'],
-  delete:['删除记忆','block'], restore:['恢复记忆','write'], purge:['彻底删除','block'],
+  write_triage_stage:['闸门转待定','warn'], stage:['转入待定','warn'], stage_discard:['丢弃待定','block'],
+  promote:['挑选保存','write'], supersede:['结论取代','write'], recur:['踩坑复发','warn'], kind_promote:['账本晋级','write'],
+  delete:['删除记忆','block'], restore:['恢复记忆','write'], backup_restore:['备份恢复','write'], purge:['彻底删除','block'],
   redacted:['审计脱敏','warn'], evict:['容量淘汰','warn'], wipe:['抹除来源','block'],
-  mode:['模式切换',''], project:['项目切换',''], session_end:['会话结束',''],
+  mode:['模式切换',''], project:['项目切换',''], retag:['改归属','write'], session_end:['会话结束',''],
   digest:['会话沉淀',''], digest_inject:['上次进度注入','read'],
-  answer_first:['先答后对',''], view:['视角切换','']
+  answer_first:['先答后对',''], view:['视角切换',''], shutdown:['停止服务','warn']
 };
 const EV_ICON = {
   recall:'read', recall_blocked:'slash', proxy_inject:'read', write:'pen', write_blocked:'slash',
-  write_triage_reject:'slash', write_triage_stage:'inbox', stage:'inbox', promote:'check',
-  supersede:'rotate', recur:'alert', kind_promote:'arrow', delete:'trash', restore:'rotate',
-  purge:'trash', redacted:'slash', evict:'trash', wipe:'alert', mode:'sliders', project:'flag',
-  session_end:'flag', digest:'file', digest_inject:'clock', answer_first:'read', view:'read'
+  write_triage_reject:'slash', write_triage_stage:'inbox', stage:'inbox', stage_discard:'trash', promote:'check',
+  supersede:'rotate', recur:'alert', kind_promote:'arrow', delete:'trash', restore:'rotate', backup_restore:'rotate',
+  purge:'trash', redacted:'slash', evict:'trash', wipe:'alert', mode:'sliders', project:'flag', retag:'flag',
+  session_end:'flag', digest:'file', digest_inject:'clock', answer_first:'read', view:'read', shutdown:'power'
 };
 /* 纯读事件：默认折叠——审计流水 93% 是这类噪音，混在一起就没人看得见真正发生的事 */
-const ROUTINE = ['recall', 'proxy_inject', 'digest_inject', 'view'];
-const KEY_EVENTS = Object.keys(EV).filter(k => ROUTINE.indexOf(k) < 0);
+const ROUTINE = ['recall', 'recall_turn', 'recall_empty', 'mcp_read', 'mcp_read_request', 'mcp_digest_read', 'proxy_inject', 'digest_inject', 'view'];
+// let：boot 拉到 /api/meta 后端事件表时会重算（见 boot），
+// const 固化在加载期会让后端新增的事件类型进不了默认过滤视图
+let KEY_EVENTS = Object.keys(EV).filter(k => ROUTINE.indexOf(k) < 0);
 const MODE_ICON = { normal:'read', incognito:'slash', blank:'file', ghost:'x' };
 
 const state = {
   view: 'overview',
   overview: null,
-  mem: { q:'', kind:'', imp:'', agent:'', offset:0, items:[], total:0, ranked:false },
+  mem: { q:'', kind:'', imp:'', agent:'', category:'', offset:0, items:[], total:0, ranked:false },
   audit: { event:'', session:'', key:true, offset:0, items:[], total:0, live:false },
   staged: [], sessions: [], trash: [],
   cache: {}
@@ -851,9 +896,12 @@ function showView(id) {
     else b.removeAttribute('aria-current');
   });
   stopLive();
+  // 切走再切回时恢复实时轮询：state.audit.live 与按钮状态都还在，
+  // 但定时器已在切换时被清掉——不补这一句，「实时」是哑的
+  if (id === 'audit' && state.audit.live) startLive();
   const run = {
     overview: loadOverview, memories: loadMemories, audit: loadAudit,
-    staged: loadStaged, trash: loadTrash, sessions: loadSessions
+    staged: loadStaged, trash: loadTrash, sessions: loadSessions, govern: loadGovern
   }[id];
   const p = run ? run() : null;
   if (p && p.catch) p.catch(e => toast(e.message, 'err'));
@@ -1044,6 +1092,44 @@ function renderKindSeg() {
     '<button class="seg-b" data-action="mem-kind" data-kind="' + v + '" aria-pressed="' +
     (state.mem.kind === v) + '">' + l + '</button>').join('');
 }
+let categoryLabels = {};
+let categoryCounts = {};
+let organizingMemories = false;
+let selectedMemories = new Set();
+let memoryLoad = 0;
+function categoryOptions(selected, placeholder) {
+  return (placeholder ? '<option value="">' + esc(placeholder) + '</option>' : '') +
+    Object.entries(categoryLabels).map(([key, label]) => '<option value="' + esc(key) + '"' +
+      (key === selected ? ' selected' : '') + '>' + esc(label) + '</option>').join('');
+}
+function renderCategoryFilters() {
+  const counts = Object.values(categoryCounts);
+  const list = [['', '全部分类', counts.reduce((sum, n) => sum + n, 0)],
+    ...Object.entries(categoryLabels).map(([key, label]) => [key, label, categoryCounts[key] || 0])];
+  $('#mem-categories').innerHTML = list.map(([key, label, n]) =>
+    '<button class="seg-b" data-action="mem-category" data-category="' + esc(key) + '" aria-pressed="' +
+    (state.mem.category === key) + '">' + esc(label) + ' ' + nf(n) + '</button>').join('');
+}
+function syncMemorySelection() {
+  $('#mem-selected').textContent = '已选 ' + selectedMemories.size + ' 条';
+  const page = $('#mem-select-page');
+  const size = state.mem.items.length;
+  page.checked = size > 0 && selectedMemories.size === size;
+  page.indeterminate = selectedMemories.size > 0 && !page.checked;
+  $('[data-action="mem-move"]').disabled = !selectedMemories.size || !$('#mem-bulk-category').value;
+}
+async function moveMemories() {
+  const ids = [...selectedMemories];
+  const category = $('#mem-bulk-category').value;
+  if (!ids.length || !category) return;
+  try {
+    const result = await api('/api/memory/categorize', {method:'POST',
+      headers:{'Content-Type':'application/json', 'X-OwnMem-UI':'1'}, body:JSON.stringify({ids, category})});
+    ids.forEach(id => { delete state.cache[id]; });
+    toast('已更新 ' + result.changed + ' 条记忆的分类');
+    await loadMemories();
+  } catch (e) { toast(e.message, 'err'); }
+}
 function fillAgentSelect() {
   const s = (state.overview && state.overview.stats) || {};
   const agents = Object.keys(s.by_agent || {});
@@ -1055,18 +1141,23 @@ function fillAgentSelect() {
 }
 async function loadMemories(append) {
   const m = state.mem;
-  if (!append) m.offset = 0;
+  const version = ++memoryLoad;
+  if (!append) { m.offset = 0; selectedMemories.clear(); syncMemorySelection(); }
   const p = new URLSearchParams({ limit: 60, offset: m.offset });
   if (m.q) p.set('q', m.q);
   if (m.agent) p.set('agent', m.agent);
   if (m.kind) p.set('kind', m.kind);
   if (m.imp) p.set('importance', m.imp);
+  if (m.category) p.set('category', m.category);
   const box = $('#mem-list');
   if (!append) box.innerHTML = empty('读取中', '');
   try {
     if (!state.overview) await loadOverview().catch(() => {});
     fillAgentSelect();
-    const d = await api('/api/memories?' + p.toString());
+    const [d, group] = await Promise.all([api('/api/memories?' + p.toString()),
+      append ? Promise.resolve(null) : api('/api/categories')]);
+    if (version !== memoryLoad) return;
+    if (group) { categoryCounts = group.counts || {}; renderCategoryFilters(); }
     const items = d.items || [];
     (d.items || []).forEach(x => { state.cache[x.id] = x; });
     m.total = d.total || 0;
@@ -1076,12 +1167,16 @@ async function loadMemories(append) {
     m.offset = m.items.length;
     renderMemories();
   } catch (e) {
+    if (version !== memoryLoad) return;
     box.innerHTML = empty('加载失败', e.message);
   }
 }
 function renderMemories() {
   const m = state.mem;
   const box = $('#mem-list');
+  $('#mem-bulk').style.display = organizingMemories ? 'flex' : 'none';
+  $('[data-action="mem-organize"]').setAttribute('aria-pressed', String(organizingMemories));
+  syncMemorySelection();
   $('#mem-count').textContent = m.total ? ('显示 ' + m.items.length + ' / ' + nf(m.total) + ' 条' +
     (m.ranked ? '（按相关度）' : '')) : '';
   if (!m.items.length) {
@@ -1096,6 +1191,7 @@ function memRow(x) {
   const k = KIND[x.kind] || KIND.conclusion;
   const tags = (x.tags || []).slice(0, 3);
   const meta = [
+    '<span class="tag">' + esc(categoryLabels[x.category] || '未分类') + '</span>',
     '<span>' + esc(x.agent || 'unknown') + '</span>',
     x.project ? '<span class="tag">' + esc(x.project) + '</span>' : '',
     '<span>命中 ' + (x.hits || 0) + '</span>',
@@ -1103,11 +1199,13 @@ function memRow(x) {
     x.superseded_by ? '<span class="void">已被取代</span>' : '',
     tags.map(t => '<span class="tag">#' + esc(t) + '</span>').join('')
   ].filter(Boolean).join('<span class="sep">·</span>');
-  return '<article class="row" data-action="open-mem" data-id="' + esc(x.id) + '" tabindex="0">' +
-    '<span class="mark k-' + esc(x.kind || 'conclusion') + '" title="' + k.label + '">' + k.ch + '</span>' +
+  const marker = organizingMemories ? '<input type="checkbox" class="js-mem-select" aria-label="选择记忆" data-id="' +
+    esc(x.id) + '"' + (selectedMemories.has(x.id) ? ' checked' : '') + '>' :
+    '<span class="mark k-' + esc(x.kind || 'conclusion') + '" title="' + k.label + '">' + k.ch + '</span>';
+  return '<article class="row" data-action="open-mem" data-id="' + esc(x.id) + '" tabindex="0">' + marker +
     '<div><div class="row-t">' + esc(x.content) + '</div>' +
     '<div class="row-m">' + meta + '</div></div>' +
-    '<div class="row-r"><span class="imp ' + esc(x.importance) + '">' + (IMP[x.importance] || x.importance) + '</span>' +
+    '<div class="row-r"><span class="imp ' + esc(x.importance) + '">' + esc(IMP[x.importance] || x.importance) + '</span>' +
     '<span class="row-d">' + esc((x.created_at || '').slice(0, 10)) + '</span></div></article>';
 }
 
@@ -1119,6 +1217,7 @@ function renderEventOptions() {
 }
 async function loadAudit(append) {
   const a = state.audit;
+  if (!append) loadRecallTurns(a.session);
   if (!append) a.offset = 0;
   const p = new URLSearchParams({ limit: 120, offset: a.offset });
   if (a.event) p.set('events', a.event);
@@ -1138,6 +1237,79 @@ async function loadAudit(append) {
   } catch (e) {
     box.innerHTML = empty('加载失败', e.message);
   }
+}
+
+const recallReasons = {
+  always:'常驻规则', condition_match:'场景命中', condition:'场景条件未命中',
+  relevance:'相关度命中', alias:'术语别名命中', related_budget:'相关预算不足', always_budget:'场景预算不足',
+  budget_overflow:'首条超额保留', limit:'达到条数上限', previous_session:'上次会话沉淀',
+  digest_trimmed:'上次会话沉淀（按额度截取）', independent_answer:'独立方案原文'
+};
+const recallChannels = { hook:'Hook', gateway:'网关请求', cli:'CLI' };
+let recallLoad = 0;
+function recallItems(items, skipped) {
+  return (Array.isArray(items) ? items : []).filter(item => item && item.id).map(item => {
+    const button = '<button class="btn btn-sm btn-quiet" data-action="' +
+      (item.type === 'digest' ? 'open-digest' : 'open-mem') + '" data-id="' + esc(item.id) + '">' + esc(item.id) + '</button>';
+    return '<div class="bar" style="margin:3px 0">' + button +
+      '<span class="note">' + esc(recallReasons[item.reason] || item.reason || '') +
+      (item.category ? ' · ' + esc(categoryLabels[item.category] || item.category) : '') +
+      (item.source ? ' · ' + esc(item.source) : '') + (item.chars != null ? ' · ' + nf(item.chars) + ' 字' : '') +
+      (item.score != null ? ' · 相关分 ' + esc(item.score) : '') + '</span></div>';
+  }).join('') || (skipped ? '' : '<p class="note">无记忆条目</p>');
+}
+function recallBudget(budget) {
+  if (!budget || budget.total_chars == null) return '';
+  return '<p class="note">总计 ' + nf(budget.total_chars) + ' 字 · 相关 ' + nf(budget.used + (budget.related_header_chars || 0)) +
+    ' / ' + nf(budget.related_available) + ' · 场景规则 ' + nf(budget.always_used) + ' / ' + nf(budget.always_budget) +
+    ' · 无条件规则 ' + nf(budget.mandatory_chars) + (budget.overflow ? ' · 超额 ' + nf(budget.overflow) + ' 字' : '') + '</p>';
+}
+async function loadRecallTurns(session) {
+  const version = ++recallLoad;
+  const box = $('#recall-turns');
+  try {
+    const data = await api('/api/recall/turns?session_id=' + encodeURIComponent(session || '') + '&limit=12');
+    if (version !== recallLoad) return;
+    const r = data.receipt;
+    $('#recall-summary').textContent = r ? `注入 ${r.injection_turns} 轮 · 查询 ${r.mcp_queries} 次 · 读取 ${r.distinct_memories_read} 条` : '最近 12 轮';
+    box.innerHTML = (data.items || []).map(turn => {
+      const m = turn.metadata || {};
+      return '<details style="padding:9px 0;border-bottom:1px solid var(--rule)"><summary style="cursor:pointer">' +
+        esc((turn.ts || '').slice(0,19).replace('T',' ')) + ' · ' + esc(recallChannels[m.channel] || turn.agent) +
+        ' · <span title="' + esc(turn.session_id) + '">' + esc(shortSid(turn.session_id)) + '</span>' +
+        ' · ' + esc(m.project || '全局') + ' · ' + esc(turn.mode || '') + ' · ' + esc(turn.detail) + '</summary>' +
+        recallBudget(m.budget) + recallItems(m.included, false) +
+        ((m.skipped || []).length ? '<p class="note">本轮跳过</p>' + recallItems(m.skipped, true) : '') + '</details>';
+    }).join('') || empty('暂无逐轮记录', '运行自动召回后可在这里查看注入结果');
+  } catch (e) { if (version === recallLoad) box.innerHTML = empty('加载失败', e.message); }
+}
+function openRecallPreview() {
+  openDrawer('只读召回预览',
+    '<label>会话 ID<input class="input" id="preview-sid" style="width:100%" placeholder="留空使用新会话设置" value="' + esc(state.audit.session) + '"></label>' +
+    '<label>这轮想问什么<textarea class="input" id="preview-prompt" style="width:100%;min-height:90px"></textarea></label>' +
+    '<div id="preview-result" aria-live="polite"></div>',
+    '<button class="btn btn-primary" data-action="run-recall-preview">预览</button>');
+}
+async function runRecallPreview() {
+  const box = $('#preview-result');
+  try {
+    const result = await api('/api/recall/preview', {
+      method:'POST', headers:{'Content-Type':'application/json', 'X-OwnMem-UI':'1'},
+      body:JSON.stringify({session_id:$('#preview-sid').value, prompt:$('#preview-prompt').value})
+    });
+    box.innerHTML = recallBudget(result.budget) + recallItems(result.included, false) +
+      ((result.skipped || []).length ? '<p class="note">本轮跳过</p>' + recallItems(result.skipped, true) : '') +
+      '<div class="dr-text" style="white-space:pre-wrap">' + esc(result.context || result.reason || '无相关记忆') + '</div>';
+  } catch (e) { box.textContent = e.message; }
+}
+async function openDigest(id) {
+  try {
+    const {item} = await api('/api/digest?id=' + encodeURIComponent(id));
+    const sources = [...(item.writes || []), ...(item.topic_sources || [])];
+    openDrawer('会话沉淀', '<div class="dr-text" style="white-space:pre-wrap">' + esc(item.text) + '</div>' +
+      recallItems([...new Map(sources.map(source => [source.id, source])).values()], true),
+      '<button class="btn" data-action="close">关闭</button>');
+  } catch (e) { toast(e.message, 'err'); }
 }
 function renderAudit() {
   const a = state.audit;
@@ -1183,7 +1355,7 @@ async function loadStaged() {
           '" data-sid="' + esc(it.sid) + '">' +
         '<span><span class="st-c">' + esc(it.content) + '</span>' +
         '<span class="st-m">' + esc((it.staged_at || '').slice(0, 16).replace('T', ' ')) +
-          (it.agent ? ' · ' + esc(it.agent) : '') + '</span></span></label>').join('') +
+          (it.agent ? ' · ' + esc(it.agent) : '') + ' · ' + esc(categoryLabels[it.category] || '未分类') + '</span></span></label>').join('') +
       '</div>').join('');
     syncBulk();
   } catch (e) { box.innerHTML = empty('加载失败', e.message); }
@@ -1198,6 +1370,7 @@ async function stagedAction(kind) {
   const boxes = $$('.js-st:checked');
   if (!boxes.length) { toast('先勾选要处理的条目', 'err'); return; }
   const verb = kind === 'promote' ? '写进长期记忆' : '丢弃';
+  const category = $('#staged-category').value;
   const ok = await ask(verb + '这 ' + boxes.length + ' 条？',
     kind === 'promote' ? '写进长期记忆后，它们会像普通记忆一样被召回。' : '丢弃后就不在待定区了，审计流水里仍留着这次拦截的记录。',
     verb, kind === 'discard');
@@ -1207,7 +1380,8 @@ async function stagedAction(kind) {
   try {
     for (const [sid, ids] of Object.entries(by)) {
       const r = await api('/api/' + kind + '?session=' + encodeURIComponent(sid) +
-        '&ids=' + encodeURIComponent(ids.join(',')), { method:'POST' });
+        '&ids=' + encodeURIComponent(ids.join(',')) + (kind === 'promote' && category ? '&category=' + encodeURIComponent(category) : ''),
+        { method:'POST' });
       toast(r.message || ('已处理 ' + ids.length + ' 条'));
     }
   } catch (e) { toast(e.message, 'err'); }
@@ -1228,7 +1402,7 @@ async function loadTrash() {
       items.map(x =>
         '<tr><td><div class="cell2">' + esc(x.content) + '</div>' +
           '<div class="mono" style="margin-top:5px;font-size:10px;color:var(--ink-3)">' + esc(x.id) + '</div></td>' +
-        '<td><span class="imp ' + esc(x.importance) + '">' + (IMP[x.importance] || x.importance) + '</span></td>' +
+        '<td><span class="imp ' + esc(x.importance) + '">' + esc(IMP[x.importance] || x.importance) + '</span></td>' +
         '<td class="mono" style="font-size:11px">' + esc(x.agent || '-') + '</td>' +
         '<td class="mono" style="font-size:10.5px;color:var(--ink-3);white-space:nowrap">' +
           esc((x.updated_at || '').slice(0, 16).replace('T', ' ')) + '</td>' +
@@ -1265,20 +1439,172 @@ function renderSessions() {
     return known + ((k && !(k in VIEWS_CN)) ? '<option value="' + esc(k) + '" selected>' + esc(k) + '</option>' : '');
   };
   box.innerHTML = '<table><thead><tr><th>会话</th><th>Agent</th><th>模式</th><th>视角</th>' +
-    '<th class="num">召回</th><th class="num">写入</th><th class="num">拦截</th><th>最近</th></tr></thead><tbody>' +
+    '<th>可用分类</th><th class="num">注入轮次</th><th class="num">查询</th><th class="num">写入</th><th class="num">拦截</th><th>最近</th></tr></thead><tbody>' +
     items.map(s =>
       '<tr><td><span class="sid" data-action="copy" data-copy="' + esc(s.id) + '" title="复制会话 ID">' +
-        esc(shortSid(s.id)) + '</span></td>' +
+        esc(shortSid(s.id)) + '</span> <button class="btn btn-sm btn-quiet" data-action="session-turns" data-sid="' + esc(s.id) + '">逐轮</button></td>' +
       '<td style="font-size:12px">' + esc(s.agent || '-') + '</td>' +
       '<td><div class="sel-w"><select class="input sel" style="height:25px;font-size:11.5px" data-role="mode" data-sid="' +
         esc(s.id) + '" aria-label="模式">' + modeOpts(s.mode) + '</select></div></td>' +
       '<td><div class="sel-w"><select class="input sel" style="height:25px;font-size:11.5px" data-role="view" data-sid="' +
         esc(s.id) + '" aria-label="视角">' + viewOpts(s.view) + '</select></div></td>' +
+      '<td><button class="btn btn-sm btn-quiet" data-action="session-categories" data-sid="' + esc(s.id) + '">' +
+        esc((s.categories || '').split(',').filter(Boolean).map(key => categoryLabels[key] || key).join('、') || '全部分类') + '</button></td>' +
       '<td class="num">' + (s.recalls || 0) + '</td>' +
+      '<td class="num">' + (s.mcp_queries || 0) + '</td>' +
       '<td class="num">' + (s.writes || 0) + '</td>' +
       '<td class="num" style="color:' + (s.blocked ? 'var(--seal)' : 'inherit') + '">' + (s.blocked || 0) + '</td>' +
       '<td class="mono" style="font-size:10.5px;color:var(--ink-3);white-space:nowrap">' + esc(relTime(s.updated_at)) + '</td>' +
       '</tr>').join('') + '</tbody></table>';
+}
+
+function openCategoryScope(sid) {
+  const session = state.sessions.find(item => item.id === sid);
+  if (!session) return;
+  const allowed = new Set((session.categories || '').split(','));
+  openDrawer('会话可用分类', '<p class="note">选择这场聊天可读写的分类。需要常驻规则时，也勾选规则所属分类。清空勾选可恢复全部分类。</p>' +
+    Object.entries(categoryLabels).map(([key, label]) => '<label class="st"><input type="checkbox" class="js-scope-category" value="' +
+      esc(key) + '"' + (allowed.has(key) ? ' checked' : '') + '>' + esc(label) + '</label>').join(''),
+    '<button class="btn btn-primary" data-action="save-category-scope" data-sid="' + esc(sid) + '">保存范围</button>');
+}
+async function saveCategoryScope(sid) {
+  const categories = $$('.js-scope-category:checked').map(box => box.value).join(',');
+  try {
+    await api('/api/category-scope', {method:'POST', headers:{'Content-Type':'application/json', 'X-OwnMem-UI':'1'},
+      body:JSON.stringify({session_id:sid, categories})});
+    closeDrawer();
+    await loadSessions();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+/* ---------------- 治理（重复体检 + 会话沉淀） ---------------- */
+async function loadGovern() {
+  const dupBox = $('#dup-list');
+  const digBox = $('#dig-list');
+  try {
+    const [dups, digs] = await Promise.all([
+      api('/api/duplicates?unlinked=1'),
+      api('/api/digests?limit=20')
+    ]);
+    const pairs = dups.pairs || [];
+    $('#dup-meta').textContent = '扫描 ' + dups.scanned + ' 条 · 未挂链近似重复 ' + dups.unlinked + ' 组';
+    if (!pairs.length) {
+      dupBox.innerHTML = empty('账本很干净', '没有未挂取代链的近似重复条目');
+    } else {
+      dupBox.innerHTML = pairs.map(p =>
+        '<div style="padding:14px 0;border-bottom:1px solid var(--rule)">' +
+          '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">' +
+            '<span class="imp high">相似度 ' + Math.round((p.sim || 0) * 100) + '%</span>' +
+            '<span class="mono muted" style="font-size:11px">' + esc(p.older.id) + ' → ' + esc(p.newer.id) + '</span>' +
+            '<span class="sp"></span>' +
+            '<button class="btn btn-sm btn-quiet" data-action="open-mem" data-id="' + esc(p.older.id) + '">看旧条</button>' +
+            '<button class="btn btn-sm btn-quiet" data-action="open-mem" data-id="' + esc(p.newer.id) + '">看新条</button>' +
+            '<button class="btn btn-sm btn-primary" data-action="link-pair" data-old="' + esc(p.older.id) +
+              '" data-new="' + esc(p.newer.id) + '">挂取代链</button>' +
+          '</div>' +
+          '<div style="font-size:12.5px;color:var(--ink-2);line-height:1.65">' +
+            '<div><b class="mono" style="color:var(--ink-3)">[旧]</b> ' + esc((p.older.content || '').slice(0, 140)) + '</div>' +
+            '<div style="margin-top:4px"><b class="mono" style="color:var(--seal)">[新]</b> ' + esc((p.newer.content || '').slice(0, 140)) + '</div>' +
+          '</div>' +
+        '</div>'
+      ).join('');
+    }
+    const items = digs.items || [];
+    $('#dig-meta').textContent = '最近 ' + items.length + ' 份会话沉淀';
+    if (!items.length) {
+      digBox.innerHTML = empty('还没有会话沉淀', '会话结束时运行 ownmem session-end 会自动生成');
+    } else {
+      digBox.innerHTML = items.map(d =>
+        '<div style="padding:13px 0;border-bottom:1px solid var(--rule)">' +
+          '<div class="mono" style="font-size:10.5px;color:var(--ink-3);margin-bottom:6px">' +
+            esc((d.created_at || '').slice(0, 16).replace('T', ' ')) + ' · 项目=' + esc(d.project || '全局') +
+            ' · agent=' + esc(d.agent || '-') + ' · 写入 ' + (d.writes_n || 0) + ' 条' +
+          '</div>' +
+          '<div style="font-size:12.5px;line-height:1.7;color:var(--ink-2);white-space:pre-wrap">' +
+            esc(d.text || '') + '</div><button class="btn btn-sm btn-quiet" data-action="open-digest" data-id="' + esc(d.id) + '">查看来源</button>' +
+        '</div>'
+      ).join('');
+    }
+  } catch (e) {
+    dupBox.innerHTML = empty('加载失败', e.message);
+  }
+}
+
+async function linkPair(oldId, newId) {
+  const ok = await ask('挂取代链？', '将 ' + oldId + ' 标记为被 ' + newId + ' 取代。旧条不会删除，但不再参与召回。', '确认挂链', false);
+  if (!ok) return;
+  try {
+    const r = await api('/api/memory/link', {
+      method:'POST',
+      headers:{ 'X-OwnMem-UI':'1', 'Content-Type':'application/json' },
+      body: JSON.stringify({ old_id: oldId, new_id: newId })
+    });
+    toast(r.message || '已挂取代链');
+    delete state.cache[oldId];
+    delete state.cache[newId];
+    await loadGovern();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function openEditMemory(id) {
+  const m = state.cache[id];
+  if (!m) { toast('找不到这条记忆', 'err'); return; }
+  const impOpts = ['always','critical','high','normal','low'].map(k =>
+    '<option value="' + k + '"' + (m.importance === k ? ' selected' : '') + '>' + esc(IMP[k]) + ' (' + k + ')</option>'
+  ).join('');
+  openDrawer(
+    '<span class="mono" style="font-size:11px">编辑记忆 · ' + esc(m.id) + '</span>',
+    '<div style="display:flex;flex-direction:column;gap:12px">' +
+      '<div><div class="col-cap" style="margin-bottom:6px">内容</div>' +
+      '<textarea id="ed-content" class="input" style="width:100%;min-height:150px;padding:10px;line-height:1.65;resize:vertical">' +
+        esc(m.content || '') + '</textarea></div>' +
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
+        '<div><div class="col-cap" style="margin-bottom:6px">重要度</div>' +
+        '<select id="ed-imp" class="input sel" style="width:100%">' + impOpts + '</select></div>' +
+        '<div><div class="col-cap" style="margin-bottom:6px">项目（留空 = 全局）</div>' +
+        '<input id="ed-proj" class="input" style="width:100%" value="' + esc(m.project || '') + '" placeholder="全局"></div>' +
+      '</div>' +
+      '<div><div class="col-cap" style="margin-bottom:6px">标签（逗号分隔，支持 when:词1|词2）</div>' +
+      '<input id="ed-tags" class="input" style="width:100%" value="' + esc((m.tags || []).join(', ')) + '" placeholder="留空表示无标签"></div>' +
+      '<label>来源记忆 ID（逗号分隔）<input id="ed-evidence" class="input" style="width:100%" value="' + esc((m.evidence_ids || []).join(', ')) + '"></label>' +
+      '<label>生效日期<input id="ed-effective" type="date" class="input" value="' + esc(m.effective_on || '') + '"></label>' +
+      '<label>用途分类<select class="input sel" id="ed-category" style="width:100%">' + categoryOptions(m.category || 'uncategorized') + '</select></label>' +
+    '</div>',
+    '<button class="btn btn-sm btn-quiet" data-action="open-mem" data-id="' + esc(m.id) + '">返回</button>' +
+    '<span class="sp"></span>' +
+    '<button class="btn btn-sm btn-primary" data-action="save-mem" data-id="' + esc(m.id) + '">保存修改</button>'
+  );
+}
+
+async function saveEditMemory(id) {
+  const m = state.cache[id] || {};
+  const payload = {
+    id,
+    content: $('#ed-content').value,
+    importance: $('#ed-imp').value,
+    tags: $('#ed-tags').value,
+    project: $('#ed-proj').value,
+    evidence: $('#ed-evidence').value,
+    effective_on: $('#ed-effective').value,
+    category: $('#ed-category').value || m.category || 'uncategorized'
+  };
+  if ((m.importance === 'always' || payload.importance === 'always') &&
+      (payload.project || '').trim() !== (m.project || '').trim()) {
+    const ok = await ask('修改常驻规则的项目归属？', '常驻规则打上项目标签后在其他项目里不再冒头，确认要改吗？', '强制修改', true);
+    if (!ok) return;
+    payload.force_always_retag = true;
+  }
+  try {
+    const r = await api('/api/memory/edit', {
+      method:'POST',
+      headers:{ 'X-OwnMem-UI':'1', 'Content-Type':'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (r.item) state.cache[id] = r.item;
+    toast(r.message || '已保存');
+    await openMemory(id, true);
+    if (state.view === 'memories') await loadMemories();
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 /* ---------------- 抽屉 ---------------- */
@@ -1316,10 +1642,12 @@ async function openMemory(id, fromRoute) {
     ['账本', k.label],
     ['来源', (m.agent || '-') + ' · ' + (m.source || '-')],
     ['项目', m.project || '全局'],
+    ['分类', categoryLabels[m.category] || '未分类'],
     ['标签', (m.tags || []).join('、') || '—'],
     ['命中', String(m.hits || 0)],
     ['创建', m.created_at || ''],
     ['更新', m.updated_at || ''],
+    ['生效日期', m.effective_on || '—'],
     ['会话', m.session_id || '-'],
     ['ID', m.id]
   ];
@@ -1334,15 +1662,17 @@ async function openMemory(id, fromRoute) {
   }
   openDrawer(
     '<span class="mark k-' + esc(m.kind || 'conclusion') + '">' + k.ch + '</span>' +
-    '<span class="imp ' + esc(m.importance) + '">' + (IMP[m.importance] || m.importance) + '</span>' +
+    '<span class="imp ' + esc(m.importance) + '">' + esc(IMP[m.importance] || m.importance) + '</span>' +
     '<span class="mono muted" style="font-size:10px;letter-spacing:.08em">' + esc(relTime(m.created_at)) + '</span>',
     '<div class="dr-text">' + esc(m.content) + '</div>' +
     (m.recurred ? '<div style="margin-top:14px;font:11px/1.6 var(--mono);color:var(--seal)">踩过 ' + m.recurred +
       ' 次' + ((m.recurred_agents || []).length ? ' · ' + esc(m.recurred_agents.join('、')) : '') + '</div>' : '') +
     chain +
+    ((m.evidence_ids || []).length ? '<p class="note">来源记忆</p>' + recallItems(m.evidence_ids.map(id => ({id})), true) : '') +
     '<dl class="kv">' + rows.map(([a, b]) =>
       '<dt>' + a + '</dt><dd>' + (a === 'ID' ? '<span data-action="copy" data-copy="' + esc(b) +
         '" style="cursor:pointer">' + esc(b) + '</span>' : esc(b)) + '</dd>').join('') + '</dl>',
+    '<button class="btn btn-sm btn-quiet" data-action="edit-mem" data-id="' + esc(m.id) + '">编辑</button>' +
     '<button class="btn btn-sm btn-danger" data-action="del-mem" data-id="' + esc(m.id) + '">删除</button>' +
     '<span class="sp"></span><button class="btn btn-sm" data-action="close">关闭</button>'
   );
@@ -1350,8 +1680,11 @@ async function openMemory(id, fromRoute) {
     history.replaceState(null, '', '#/memory/' + m.id);
   }
 }
-async function openEvents(gi) {
-  const groups = $('#audit-list')._groups || [];
+async function openEvents(gi, box) {
+  // 分组跟着渲染它的容器走：总览「最近动静」（#recent-audit）与审计页
+  // （#audit-list）是两个容器，只读 #audit-list 会让总览点击无反应，
+  // 或弹出上一次审计页的陈旧分组
+  const groups = (box && box._groups) || $('#audit-list')._groups || [];
   const g = groups[gi];
   if (!g) return;
   const label = (EV[g.event] || [g.event])[0];
@@ -1464,6 +1797,7 @@ async function stopServer() {
 }
 
 document.addEventListener('click', e => {
+  if (e.target.classList.contains('js-mem-select')) return;
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const act = el.dataset.action;
@@ -1475,17 +1809,32 @@ document.addEventListener('click', e => {
   if (act === 'stop') { stopServer(); return; }
   if (act === 'set-mode') { setMode(el.dataset.mode); return; }
   if (act === 'open-mem') { openMemory(el.dataset.id); return; }
+  if (act === 'edit-mem') { openEditMemory(el.dataset.id); return; }
+  if (act === 'save-mem') { saveEditMemory(el.dataset.id); return; }
   if (act === 'del-mem') { delMem(el.dataset.id); return; }
+  if (act === 'link-pair') { linkPair(el.dataset.old, el.dataset.new); return; }
+  if (act === 'govern-refresh') { loadGovern(); return; }
   if (act === 'restore') { restoreMem(el.dataset.id); return; }
   if (act === 'purge') { purgeMem(el.dataset.id); return; }
   if (act === 'mem-kind') { state.mem.kind = el.dataset.kind; renderKindSeg(); loadMemories(); return; }
+  if (act === 'mem-category') { state.mem.category = el.dataset.category; renderCategoryFilters(); loadMemories(); return; }
+  if (act === 'mem-organize') {
+    organizingMemories = !organizingMemories; selectedMemories.clear(); renderMemories(); return;
+  }
+  if (act === 'mem-move') { moveMemories(); return; }
   if (act === 'mem-more') { loadMemories(true); return; }
   if (act === 'mem-reset') {
-    state.mem = { q:'', kind:'', imp:'', agent:'', offset:0, items:[], total:0, ranked:false };
+    state.mem = { q:'', kind:'', imp:'', agent:'', category:'', offset:0, items:[], total:0, ranked:false };
     $('#mem-q').value = ''; $('#mem-imp').value = ''; $('#mem-agent').value = '';
-    renderKindSeg(); loadMemories(); return;
+    renderKindSeg(); renderCategoryFilters(); loadMemories(); return;
   }
   if (act === 'audit-refresh') { loadAudit(); return; }
+  if (act === 'recall-preview') { openRecallPreview(); return; }
+  if (act === 'run-recall-preview') { runRecallPreview(); return; }
+  if (act === 'open-digest') { openDigest(el.dataset.id); return; }
+  if (act === 'session-turns') {
+    state.audit.session = el.dataset.sid; $('#audit-session').value = el.dataset.sid; go('/audit'); return;
+  }
   if (act === 'audit-more') { loadAudit(true); return; }
   if (act === 'audit-key') {
     state.audit.key = !state.audit.key;
@@ -1499,7 +1848,7 @@ document.addEventListener('click', e => {
     else stopLive();
     return;
   }
-  if (act === 'open-ev') { openEvents(Number(el.dataset.gi)); return; }
+  if (act === 'open-ev') { openEvents(Number(el.dataset.gi), el.parentElement); return; }
   if (act === 'staged-all') {
     const boxes = $$('.js-st');
     const all = boxes.every(b => b.checked);
@@ -1509,11 +1858,21 @@ document.addEventListener('click', e => {
   if (act === 'staged') { stagedAction(el.dataset.kind); return; }
   if (act === 'trash-refresh') { loadTrash(); return; }
   if (act === 'sess-refresh') { loadSessions(); return; }
+  if (act === 'session-categories') { openCategoryScope(el.dataset.sid); return; }
+  if (act === 'save-category-scope') { saveCategoryScope(el.dataset.sid); return; }
   if (act === 'ask-yes') { closeAsk(true); return; }
   if (act === 'ask-no') { closeAsk(false); return; }
 });
 document.addEventListener('change', e => {
   const el = e.target;
+  if (el.id === 'mem-bulk-category') { syncMemorySelection(); return; }
+  if (el.id === 'mem-select-page') {
+    selectedMemories = new Set(el.checked ? state.mem.items.map(item => item.id) : []); renderMemories(); return;
+  }
+  if (el.classList.contains('js-mem-select')) {
+    if (el.checked) selectedMemories.add(el.dataset.id); else selectedMemories.delete(el.dataset.id);
+    syncMemorySelection(); return;
+  }
   if (el.id === 'mem-imp') { state.mem.imp = el.value; loadMemories(); }
   else if (el.id === 'mem-agent') { state.mem.agent = el.value; loadMemories(); }
   else if (el.id === 'audit-event') { state.audit.event = el.value; loadAudit(); }
@@ -1554,7 +1913,7 @@ document.addEventListener('keydown', e => {
     }
     return;
   }
-  if (/^[1-6]$/.test(e.key)) { go('/' + VIEWS[Number(e.key) - 1].id); return; }
+  if (/^[1-7]$/.test(e.key)) { go('/' + VIEWS[Number(e.key) - 1].id); return; }
   if (e.key === 'r' && !e.metaKey && !e.ctrlKey) { showView(state.view); }
 });
 
@@ -1574,6 +1933,54 @@ function toggleTheme() {
 }
 $('#theme-btn').addEventListener('click', toggleTheme);
 
+/* 导入：读取本地 JSON 备份，走合并导入（已有条目不动） */
+$('#import-btn').addEventListener('click', () => { $('#import-file').click(); });
+$('#import-file').addEventListener('change', async e => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const bundle = JSON.parse(text);
+    const ok = await ask('合并导入这份备份？', '按 ID 补进缺失的记忆/会话/沉淀，已有条目与现有审计流水不会被覆盖。', '开始导入', false);
+    if (!ok) return;
+    const r = await api('/api/import', {
+      method:'POST',
+      headers:{ 'X-OwnMem-UI':'1', 'Content-Type':'application/json' },
+      body: JSON.stringify(bundle)
+    });
+    toast(r.message || '导入完成');
+    await refreshCounts();
+    showView(state.view);
+  } catch (err) {
+    toast('导入失败：' + err.message, 'err');
+  }
+});
+
+/* 导出：走 fetch 带上 X-OwnMem-UI 专有头（服务端要求，挡跨站强制下载），
+   拿到 JSON 后在浏览器侧生成文件下载。 */
+$('#export-btn').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/export', { headers: { 'X-OwnMem-UI': '1' } });
+    if (!r.ok) {
+      let d = {}; try { d = await r.json(); } catch (e) {}
+      throw new Error(d.error || ('导出失败 ' + r.status));
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ownmem-' + new Date().toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast('整本账已导出');
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+});
+
 /* 启动 */
 window.addEventListener('hashchange', route);
 (async function boot() {
@@ -1589,9 +1996,15 @@ window.addEventListener('hashchange', route);
       if (EV[k]) EV[k][0] = meta.events[k]; else EV[k] = [meta.events[k], ''];
     });
     if (meta.kinds) Object.keys(meta.kinds).forEach(k => { if (KIND[k]) KIND[k].label = meta.kinds[k]; });
+    if (meta.categories) categoryLabels = meta.categories;
     if (meta.views) Object.keys(meta.views).forEach(k => { VIEWS_CN[k] = meta.views[k]; });
+    // 后端事件表并入后重算默认过滤：KEY_EVENTS 曾在加载期按内置 EV 固化
+    KEY_EVENTS = Object.keys(EV).filter(k => ROUTINE.indexOf(k) < 0);
   } catch (e) { /* 内置兜底文案够用 */ }
   renderEventOptions();
+  renderCategoryFilters();
+  $('#mem-bulk-category').innerHTML = categoryOptions('', '移动到分类');
+  $('#staged-category').innerHTML = categoryOptions('', '沿用原分类');
   await loadOverview().catch(e => toast(e.message, 'err'));
   route();
 })();

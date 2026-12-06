@@ -11,22 +11,34 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
 
 from . import __version__
-from .core import audit, bridge, db, digest as digest_mod, divergence, sessions, triage
+from .core import audit, backup, bridge, categories, db, dedup, digest as digest_mod, divergence, sessions, triage
 from .core.store import (
-    KIND_LABELS, MAX_CONTENT, PREVIEW_LEN, VALID_IMPORTANCE, VALID_KINDS,
+    DUP_THRESHOLD, KIND_LABELS, MAX_CONTENT, PREVIEW_LEN, VALID_IMPORTANCE, VALID_KINDS,
     MemoryStore, format_hits,
 )
+from .core.text import strip_bom
 from .gateway import policy, recall as recall_mod
+from .gateway.read_policy import ReadScope
 
 
 def _fix_console() -> None:
-    """Windows 控制台默认 GBK，中文输出会炸——统一切到 UTF-8。"""
-    for stream in (sys.stdout, sys.stderr):
+    """Windows 控制台默认 GBK，中文输出会炸——统一切到 UTF-8。
+
+    stdin 同样要重设：hook 通过管道发来的 JSON 是 UTF-8，中文 Windows 上
+    管道默认按 locale（GBK）解码，轻则乱码、重则 UnicodeDecodeError 被
+    _read_stdin_safe 当 ValueError 静默吞掉——每轮召回就此无声失效，
+    而任何地方都看不到报错（mcp_stdio.py 修过同一个坑，这里对齐）。
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
         except (AttributeError, ValueError):
             pass
 
@@ -42,8 +54,10 @@ def _resolve_session(args, conn) -> str:
     而 hook 写进去的是 JSON——结果整个 JSON 被当成会话 id，那个会话又是按
     default_mode 新建的，于是在隐身会话里也能绕过闸门写进去。
     """
-    agent = getattr(args, "agent", "") or "cli"
+    agent = getattr(args, "agent", "") or os.environ.get("OWNMEM_AGENT") or "cli"
     sid = getattr(args, "session", "") or os.environ.get("OWNMEM_SESSION", "")
+    if not sid and agent in ("claude-code", "codex"):
+        sid = bridge.require_client_session(conn, agent, bridge.client_id(agent))
     if not sid:
         # 按 agent 分别记忆「当前会话」，避免不同 harness 之间串会话
         sid = bridge.read(conn, agent)
@@ -58,8 +72,13 @@ def _resolve_session(args, conn) -> str:
 # recall：自动召回（含 Claude Code hook 协议）
 # ---------------------------------------------------------------------------
 def _read_hook_payload(raw: str) -> dict:
-    """Claude Code 的 hook 通过 stdin 传 JSON。解析失败时把原文当 prompt。"""
-    raw = (raw or "").strip()
+    """Claude Code 的 hook 通过 stdin 传 JSON。解析失败时把原文当 prompt。
+
+    带 BOM 也要能认：Windows 上 PowerShell 管道、部分编码器会在 JSON 前面
+    塞一个 U+FEFF，str.strip() 不吃它，于是整段 JSON 被当成 prompt 去检索
+    ——召回出来的全是噪音，却看不出哪里出了问题。
+    """
+    raw = strip_bom(raw)
     if not raw:
         return {}
     try:
@@ -79,7 +98,7 @@ def _read_stdin_safe(timeout: float = 1.5) -> str:
     hook 场景下 JSON 立刻到达，1.5 秒绰绰有余；超时就当没有 payload，
     后面走桥接会话兜底——宁可少一条 payload，也不能让命令卡住。
     """
-    if sys.stdin.isatty():
+    if sys.stdin is None or sys.stdin.isatty():
         return ""
     import threading
 
@@ -111,25 +130,19 @@ def cmd_recall(args) -> int:
         or payload.get("session_id", "")
         or os.environ.get("OWNMEM_SESSION", "")
     )
-    agent = args.agent or ("claude-code" if args.hook == "claude" else "cli")
+    agent = args.agent or {"claude": "claude-code", "codex": "codex"}.get(args.hook, "cli")
 
-    if session_id:
-        sessions.touch_session(conn, session_id, agent=agent)
+    if args.preview:
+        if args.hook != "none":
+            sys.stderr.write("--preview 只用于手动预览。\n")
+            return 1
+        session_id = session_id or bridge.read(conn, agent) or sessions.new_session_id()
+        res = recall_mod.recall_context(conn, prompt, session_id=session_id, project=args.project,
+                                        limit=args.limit, log=False)
     else:
-        session_id = _resolve_session(args, conn)
+        res = _run_recall(conn, args, session_id, agent, prompt)
 
-    limit = args.limit
-    if payload.get("session_id"):
-        # 落下桥接设置：同一对话里的 MCP 读写（同 agent）会读它对齐到同一会话，
-        # 这样 hook 的召回和 MCP 的写入才能合成同一张会话回执
-        bridge.write(conn, agent, payload["session_id"])
-
-    res = recall_mod.recall_context(
-        conn, prompt, session_id=session_id, agent=agent, limit=limit,
-        project=getattr(args, "project", "") or "",
-    )
-
-    if args.hook == "claude":
+    if args.hook in ("claude", "codex"):
         out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit"}}
         if res["context"]:
             out["hookSpecificOutput"]["additionalContext"] = res["context"]
@@ -139,12 +152,31 @@ def cmd_recall(args) -> int:
     if args.json:
         sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
-
     if res["context"]:
         sys.stdout.write(res["context"] + "\n")
-    elif args.verbose:
+    elif args.verbose or args.preview:
         sys.stderr.write(f"[ownmem] 未注入记忆（{res['reason'] or '无'}，模式={res['mode']}）\n")
     return 0
+
+
+def _run_recall(conn, args, session_id: str, agent: str, prompt: str) -> dict:
+    with db.transaction(conn):
+        if session_id:
+            sessions.touch_session(conn, session_id, agent=agent)
+            if args.hook != "none":
+                conn.execute("UPDATE sessions SET ended_at='' WHERE id=? AND ended_at<>''", (session_id,))
+                client = bridge.client_id(agent)
+                if client:
+                    bridge.write(conn, agent, session_id, client=client)
+        elif args.hook == "none":
+            session_id = _resolve_session(args, conn)
+        if session_id:
+            return recall_mod.recall_context(
+                conn, prompt, session_id=session_id, agent=agent, limit=args.limit,
+                project=args.project, channel="hook" if args.hook != "none" else "cli",
+            )
+        sys.stderr.write("[ownmem] hook 未提供会话 ID，本轮跳过记忆。\n")
+        return {"context": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +193,15 @@ def cmd_mode(args) -> int:
                 f"{name:<10} 读={'是' if info['read'] else '否'} 写={'是' if info['write'] else '否'}  {info['desc']} {mark}\n"
             )
         return 0
+    # 拼错必须报错而不是静默回落 normal：隐私开关上「以为开了隐身、实际
+    # 读写全开」是反向事故。回落逻辑只留给内部调用（数据里可能存着旧值）。
+    raw = (args.mode or "").strip().lower()
+    if raw not in sessions.MODES and raw not in sessions.MODE_ALIASES:
+        sys.stderr.write(
+            f"未知模式 '{args.mode}'。可选：{' / '.join(sessions.MODES)}"
+            f"（别名：{' / '.join(sessions.MODE_ALIASES)}）\n"
+        )
+        return 1
     new_mode = sessions.set_mode(conn, sid, args.mode, agent=args.agent)
     info = sessions.MODES[new_mode]
     sys.stdout.write(f"[{sid}] 模式已切为 {new_mode}（{info['desc']}）\n")
@@ -180,6 +221,14 @@ def cmd_view(args) -> int:
             sys.stdout.write(f"（注意：当前模式为 {mode}，整体断读中，视角暂不生效）\n")
         sys.stdout.write("切换：ownmem view <名称>（支持盲审/交叉/结论 等中文别名）\n")
         return 0
+    # 与 cmd_mode 同理：视角是用户刻意设的过滤，拼错静默回落全量等于拆掉它
+    raw = (args.view or "").strip().lower().replace("_", "-")
+    if raw not in sessions.VIEWS and raw not in sessions.VIEW_ALIASES:
+        sys.stderr.write(
+            f"未知视角 '{args.view}'。可选：{' / '.join(sessions.VIEWS)}"
+            f"（别名：{' / '.join(sessions.VIEW_ALIASES)}）\n"
+        )
+        return 1
     new_view = sessions.set_view(conn, sid, args.view, agent=args.agent)
     sys.stdout.write(f"[{sid}] 视角已切为 {new_view}（{sessions.VIEWS[new_view]['desc']}）\n")
     return 0
@@ -261,6 +310,58 @@ def cmd_divergence(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# 存量重复体检：写入判重管「新的能不能进」，这一层管「已经躺在库里的」
+# ---------------------------------------------------------------------------
+def cmd_duplicates(args) -> int:
+    """扫全库近似重复，只报告不自动改。"""
+    conn = _conn()
+    rep = dedup.scan(
+        conn, low=args.min, since=args.since or "", project=args.project or "",
+        include_unlinked_only=args.unlinked,
+    )
+    if args.json:
+        data = {
+            "scanned": rep["scanned"],
+            "candidate_pairs": rep["candidate_pairs"],
+            "low": rep["low"],
+            "since": rep["since"],
+            "elapsed": rep["elapsed"],
+            "suspect_pairs": len(rep["pairs"]),
+            "unlinked": rep["unlinked"],
+            "pairs": [
+                {"sim": p["sim"], "a": p["a"]["id"], "b": p["b"]["id"],
+                 "older": p["older"]["id"], "newer": p["newer"]["id"],
+                 "linked": p["linked"], "advice": p["advice"]}
+                for p in rep["pairs"]
+            ],
+            "clusters": [[m["id"] for m in c] for c in rep["clusters"]],
+        }
+        sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    sys.stdout.write(dedup.render(rep, full=args.full) + "\n")
+    if args.topics:
+        items = MemoryStore(conn).all_active()
+        sys.stdout.write("\n" + dedup.render_topics(dedup.topic_report(items)) + "\n")
+    return 0
+
+
+def cmd_link(args) -> int:
+    """给两条**已存在**的记忆挂取代链。
+
+    `ownmem supersede` 是「写一条新结论 + 挂链」，适合结论真的变了；
+    但体检常常遇到的是「两条都已经在库里，后者已经覆盖了前者」——
+    这时再写一条新条只会让重复变成三条。link 只改两个字段，不写不删。
+    """
+    conn = _conn()
+    store = MemoryStore(conn)
+    ok, msg = store.link_supersede(args.old, args.new)
+    sys.stdout.write(msg + "\n")
+    if ok:
+        sys.stdout.write(f"可用 ownmem chain {args.old} 复查；旧条保留在库里，只是不再注入。\n")
+    return 0 if ok else 1
+
+
 def cmd_status(args) -> int:
     from .gateway import status as gateway_status
 
@@ -293,7 +394,9 @@ def cmd_add(args) -> int:
         conn, args.content, session_id=sid, agent=args.agent,
         importance=args.importance, tags=args.tags or "", source=args.source or "",
         kind=args.kind or "conclusion", project=args.project or "",
+        category=args.category,
         supersedes=getattr(args, "supersedes", "") or "",
+        evidence=args.evidence, effective_on=args.effective_on,
         force=args.force,
         channel="auto" if args.auto else "explicit",
     )
@@ -326,6 +429,8 @@ def cmd_supersede(args) -> int:
         kind=args.kind or old.get("kind", "conclusion"),
         project=args.project or old.get("project", ""),
         supersedes=args.id,
+        category=old["category"],
+        evidence=args.evidence, effective_on=args.effective_on,
         force=True,
     )
     sys.stdout.write(res["message"] + "\n")
@@ -338,15 +443,28 @@ def cmd_supersede(args) -> int:
 
 def cmd_chain(args) -> int:
     conn = _conn()
-    ch = MemoryStore(conn).chain(args.id)
+    store = MemoryStore(conn)
+    if args.at:
+        try:
+            item = store.as_of(args.id, args.at)
+        except ValueError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 1
+        if not item:
+            sys.stdout.write("该日期找不到生效的版本。\n")
+            return 1
+        sys.stdout.write(f"[{item['id']}] {item['content']}\n")
+        return 0
+    ch = store.chain(args.id)
     cur = ch["current"]
     if not cur:
         sys.stdout.write(f"未找到 {args.id}\n")
         return 1
 
     def _line(m: dict, mark: str) -> str:
-        return (f"  {mark} [{m['id']}] {m['created_at'][:16]} ({m.get('kind') or 'conclusion'}) "
-                f"{m['content'][:70]}{'…' if len(m['content']) > 70 else ''}")
+        evidence = f"｜来源 {', '.join(m['evidence_ids'])}" if m['evidence_ids'] else ""
+        return (f"  {mark} [{m['id']}] {m['effective_on'] or m['created_at'][:10]} ({m.get('kind') or 'conclusion'}) "
+                f"{m['content'][:70]}{'…' if len(m['content']) > 70 else ''}{evidence}")
 
     lines = []
     for m in reversed(ch["older"]):
@@ -366,6 +484,13 @@ def cmd_budget(args) -> int:
     from .gateway import recall as recall_mod
 
     conn = _conn()
+    if args.reset:
+        # 必须放在展示分支之前：`budget --reset` 单独跑时 --recall/--always
+        # 都是 None，旧代码会先走进「显示当前值」分支提前 return，重置永远执行不到
+        for k in ("recall_budget", "always_budget"):
+            conn.execute("DELETE FROM settings WHERE key=?", (k,))
+        sys.stdout.write("已恢复默认预算。\n")
+        return 0
     if args.recall is None and args.always is None:
         now = recall_mod._budget(conn, "recall_budget", recall_mod.DEFAULT_CHAR_BUDGET)
         alw = recall_mod._budget(conn, "always_budget", recall_mod.DEFAULT_ALWAYS_BUDGET)
@@ -376,11 +501,6 @@ def cmd_budget(args) -> int:
             f"调整：ownmem budget --recall 3000　｜　ownmem budget --always 3500\n"
             f"恢复默认：ownmem budget --reset\n"
         )
-        return 0
-    if args.reset:
-        for k in ("recall_budget", "always_budget"):
-            conn.execute("DELETE FROM settings WHERE key=?", (k,))
-        sys.stdout.write("已恢复默认预算。\n")
         return 0
     if args.recall is not None:
         if args.recall <= 0:
@@ -469,11 +589,22 @@ def cmd_project(args) -> int:
 def cmd_digest(args) -> int:
     conn = _conn()
     if args.session_end:
-        # 顺手结束会话再沉淀：SessionEnd hook 的推荐用法
+        # 「先结束会话再沉淀」是帮助文案承诺的组合行为（SessionEnd hook 用法）：
+        # 只 end 不沉淀等于把这次会话的账单扔了。等价于 session-end 的产出路径。
         sid = args.session or _resolve_session(args, conn)
         sessions.end_session(conn, sid)
-    else:
-        sid = args.session or ""
+        d = digest_mod.save(conn, sid, agent=args.agent, note=args.note or "")
+        if d.get("skipped"):
+            sys.stdout.write(
+                f"会话 {sid} 已结束。本次没有可沉淀的内容（无写入、无召回），未落盘。\n"
+            )
+            return 0
+        sys.stdout.write(
+            f"已结束会话 {sid} 并沉淀（{len(d['text'])} 字，项目={d['project'] or '全局'}）。\n\n"
+        )
+        sys.stdout.write(d["text"] + "\n")
+        return 0
+    sid = args.session or ""
     if not sid:
         sid = _resolve_session(args, conn)
 
@@ -491,7 +622,9 @@ def cmd_digest(args) -> int:
         sys.stdout.write(d["text"] + "\n")
         return 0
     elif not args.list:
-        d = digest_mod.latest(conn, project=sessions.resolve_project(conn, sid), exclude_session=sid)
+        allowed = sessions.get_categories(conn, sid)
+        d = digest_mod.latest(conn, project=sessions.resolve_project(conn, sid), exclude_session=sid,
+                              for_recall=bool(allowed), categories=allowed)
         if not d:
             sys.stdout.write("同项目还没有上一次会话的沉淀。\n")
             return 0
@@ -533,54 +666,121 @@ def cmd_triage(args) -> int:
 
 
 def cmd_edit(args) -> int:
-    """就地改写一条记忆。
+    """就地改写一条记忆（委托给 store.update，保持单一实现与原子审计）。
 
-    存在理由：a07 那条规矩写着「结论被推翻就更新原条目，不要新增平行记忆
-    让两条互相打架」，但在这之前产品里没有改内容的入口——规矩执行不了。
-    改写会留审计，改完前后都能追。
+    支持只改内容、或仅改 --tags / --clear-tags / --importance 而不必重打全文。
+    """
+    conn = _conn()
+    try:
+        sid = _resolve_session(args, conn)
+        store = MemoryStore(conn)
+        mem = store.get(args.id)
+        if mem is None:
+            sys.stderr.write(f"找不到记忆 {args.id}。\n")
+            return 1
+        old_content = mem.get("content") or ""
+        tags_arg = "" if getattr(args, "clear_tags", False) else (args.tags if args.tags else None)
+        imp_arg = args.importance if args.importance else None
+        content_arg = args.content  # None = 未传位置参数，仅改元字段
+        if all(value is None for value in (content_arg, tags_arg, imp_arg, args.evidence, args.effective_on, args.category)):
+            sys.stderr.write("请提供新内容，或指定要更新的字段。\n")
+            return 1
+        ok, msg = store.update(
+            args.id,
+            content=content_arg,
+            importance=imp_arg,
+            tags=tags_arg,
+            category=args.category,
+            evidence=args.evidence, effective_on=args.effective_on,
+            agent=args.agent,
+            session_id=sid,
+        )
+    finally:
+        conn.close()
+    if not ok:
+        sys.stderr.write(msg + "\n")
+        return 1
+    sys.stdout.write(msg + "\n")
+    if content_arg is not None and content_arg.strip() != old_content:
+        new_c = content_arg.strip()
+        sys.stdout.write(f"  旧：{old_content[:60]}{'…' if len(old_content) > 60 else ''}\n")
+        sys.stdout.write(f"  新：{new_c[:60]}{'…' if len(new_c) > 60 else ''}\n")
+    return 0
+
+
+def cmd_retag(args) -> int:
+    """改记忆的项目归属（带审计留痕）。
+
+    为什么要有这条命令：ownmem edit 只能改内容/标签/重要度，ownmem project
+    只切「当前会话」的归属、并不动记忆本身。要给已有记忆换项目，原本只能
+    直接改库——那样改动不进审计台，与「每一步都有账」相冲。
+
+    常驻规则（importance=always）默认不动：recall 读常驻层时也按项目过滤，
+    一条红线被打上项目标签后，在别的项目的会话里就不再冒出来了——
+    那等于悄悄降级了一条红线。确要改，加 --force 并在审计里留痕。
     """
     conn = _conn()
     sid = _resolve_session(args, conn)
     store = MemoryStore(conn)
-    mem = store.get(args.id)
-    if mem is None:
-        sys.stdout.write(f"找不到记忆 {args.id}。\n")
+    if getattr(args, "to_global", False) and args.project:
+        sys.stderr.write("--project 与 --global 不能同时给。\n")
         return 1
-    content = (args.content or "").strip()
-    if not content:
-        sys.stdout.write("新内容为空，未改动。\n")
+    if not getattr(args, "to_global", False) and not (args.project or "").strip():
+        sys.stderr.write("必须给 --project <名字> 或 --global（退回全局）。\n")
         return 1
-    if len(content) > MAX_CONTENT:
-        sys.stdout.write(f"内容过长（{len(content)} 字），上限 {MAX_CONTENT} 字。\n")
+    # 「退回全局」不能靠 --project ""：Windows 下命令行里的空参数会被吞掉，
+    # argparse 直接报「expected one argument」。所以给一个显式开关。
+    project = "" if getattr(args, "to_global", False) else (args.project or "").strip()
+    if project in ("global", "全局"):
+        project = ""
+    if len(project) > 64:
+        sys.stderr.write("项目名过长（上限 64 字）。\n")
+        return 1
+    ids = [i.strip() for i in (args.ids or []) if i.strip()]
+    if not ids:
+        sys.stderr.write("没有指定记忆 id。\n")
         return 1
 
-    fields = []
-    if content != mem.get("content"):
-        conn.execute("UPDATE memories SET content=? WHERE id=?", (content, args.id))
-        fields.append("内容")
-    if args.tags:
-        conn.execute("UPDATE memories SET tags=? WHERE id=?", (args.tags, args.id))
-        fields.append("标签")
-    if args.importance:
-        if args.importance not in VALID_IMPORTANCE:
-            sys.stdout.write(f"重要度只能是 {VALID_IMPORTANCE}。\n")
-            return 1
-        conn.execute("UPDATE memories SET importance=? WHERE id=?",
-                     (args.importance, args.id))
-        fields.append("重要度")
-    if not fields:
-        sys.stdout.write("没有任何改动。\n")
-        return 0
-    conn.commit()
-    audit.log(
-        conn, "write", agent=args.agent, session_id=sid, memory_id=args.id,
-        detail=audit.detail(f"改写{'/'.join(fields)}｜{content}", 120),
-    )
-    sys.stdout.write(f"已更新 {args.id}（{'/'.join(fields)}）。\n")
-    old_preview = (mem.get("content") or "")[:60]
-    sys.stdout.write(f"  旧：{old_preview}{'…' if len((mem.get('content') or '')) > 60 else ''}\n")
-    sys.stdout.write(f"  新：{content[:60]}{'…' if len(content) > 60 else ''}\n")
-    return 0
+    changed: list[tuple[str, str]] = []
+    missing: list[str] = []
+    same: list[str] = []
+    blocked: list[str] = []
+    with db.transaction(conn):
+        for mid in ids:
+            mem = store.get(mid)
+            if mem is None:
+                missing.append(mid)
+                continue
+            old = (mem.get("project") or "").strip()
+            if old == project:
+                same.append(mid)
+                continue
+            if mem.get("importance") == "always" and not args.force:
+                blocked.append(mid)
+                continue
+            conn.execute(
+                "UPDATE memories SET project=?, updated_at=? WHERE id=?",
+                (project, audit.now(), mid),
+            )
+            audit.log(
+                conn, "retag", agent=args.agent, session_id=sid, memory_id=mid,
+                detail=audit.detail(f"{old or '全局'} → {project or '全局'}", 120),
+            )
+            changed.append((mid, old))
+
+    for mid, old in changed:
+        sys.stdout.write(f"  {mid}：{old or '全局'} → {project or '全局'}\n")
+    sys.stdout.write(f"已改归属 {len(changed)} 条。\n")
+    if same:
+        sys.stdout.write(f"跳过 {len(same)} 条（归属本来就一样）。\n")
+    if blocked:
+        sys.stdout.write(
+            f"跳过 {len(blocked)} 条常驻规则（always）：{', '.join(blocked)}\n"
+            "  常驻规则在别的项目里不冒头，改它等于降级红线——要改加 --force。\n"
+        )
+    if missing:
+        sys.stderr.write(f"找不到 {len(missing)} 条：{', '.join(missing)}\n")
+    return 1 if missing else 0
 
 
 def cmd_search(args) -> int:
@@ -591,9 +791,14 @@ def cmd_search(args) -> int:
         return 1
     store = MemoryStore(conn)
     project = args.project or sessions.get_project(conn, sid)
+    scope = ReadScope.for_session(conn, sid)
+    if args.category and scope.categories and not scope.allows_category(args.category) and not args.force:
+        sys.stderr.write("该分类不在当前会话范围内。\n")
+        return 1
     top = store.search(
         args.query, limit=args.limit, agent=args.agent_filter or "", source=args.source or "",
-        project=project, kind=args.kind or "",
+        project=project, kind=args.kind or "", category=args.category,
+        visible=(lambda item: scope.allows_category(item["category"])) if scope.categories and not args.force else None,
         include_superseded=getattr(args, "superseded", False),
     )
     for mem, _ in top:
@@ -608,7 +813,7 @@ def cmd_list(args) -> int:
     store = MemoryStore(conn)
     items = store.list_active(agent=args.agent_filter or "", source=args.source or "",
                               importance=args.importance or "", kind=args.kind or "",
-                              project=args.project or "", limit=args.limit)
+                              project=args.project or "", category=args.category, limit=args.limit)
     if args.json:
         sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
         return 0
@@ -636,6 +841,7 @@ def cmd_show(args) -> int:
         f"  账本：{label.get(mem.get('kind') or 'conclusion')}　"
         f"重要度：{mem['importance']}　来源：{mem['agent']}"
         f"　项目：{mem.get('project') or '全局'}\n"
+        f"　分类：{categories.LABELS[mem['category']]}\n"
     )
     if int(mem.get("recurred") or 0):
         agents = mem.get("recurred_agents") or []
@@ -645,6 +851,10 @@ def cmd_show(args) -> int:
         )
     if mem.get("superseded_by"):
         sys.stdout.write(f"  ⛔ 已被 {mem['superseded_by']} 取代（作废，仅存档）\n")
+    if mem.get("effective_on"):
+        sys.stdout.write(f"  生效日期 {mem['effective_on']}\n")
+    if mem.get("evidence_ids"):
+        sys.stdout.write(f"  来源记忆 {', '.join(mem['evidence_ids'])}\n")
     sys.stdout.write(f"\n{mem['content']}\n")
     ch = store.chain(args.id)
     if ch["older"] or ch["newer"]:
@@ -659,22 +869,25 @@ def cmd_show(args) -> int:
 def cmd_delete(args) -> int:
     conn = _conn()
     store = MemoryStore(conn)
-    for mid in args.id:
-        ok, msg = store.delete(mid)
-        if ok:
-            audit.log(conn, "delete", agent=args.agent, memory_id=mid)
-        sys.stdout.write(msg + "\n")
+    # 删除与审计同事务：原子成立（不留「删了没记账」的窗口），且只刷一次盘
+    with db.transaction(conn):
+        for mid in args.id:
+            ok, msg = store.delete(mid)
+            if ok:
+                audit.log(conn, "delete", agent=args.agent, memory_id=mid)
+            sys.stdout.write(msg + "\n")
     return 0
 
 
 def cmd_restore(args) -> int:
     conn = _conn()
     store = MemoryStore(conn)
-    for mid in args.id:
-        ok, msg = store.restore(mid)
-        if ok:
-            audit.log(conn, "restore", agent=args.agent, memory_id=mid)
-        sys.stdout.write(msg + "\n")
+    with db.transaction(conn):
+        for mid in args.id:
+            ok, msg = store.restore(mid)
+            if ok:
+                audit.log(conn, "restore", agent=args.agent, memory_id=mid)
+            sys.stdout.write(msg + "\n")
     return 0
 
 
@@ -732,7 +945,7 @@ def cmd_promote(args) -> int:
     sid = _resolve_session(args, conn)
     ids = [s.strip() for s in (args.ids or "").split(",") if s.strip()]
     res = policy.promote(conn, sid, sids=ids, contents=args.content or [], agent=args.agent,
-                         importance=args.importance)
+                         importance=args.importance, category=args.category)
     sys.stdout.write(res["message"] + "\n")
     for msg in res.get("skipped", []):
         sys.stdout.write("  跳过：" + msg + "\n")
@@ -743,7 +956,7 @@ def cmd_discard(args) -> int:
     conn = _conn()
     sid = _resolve_session(args, conn)
     ids = [s.strip() for s in (args.ids or "").split(",") if s.strip()]
-    n = policy.discard(conn, sid, sids=ids)
+    n = policy.discard(conn, sid, sids=ids, agent=args.agent or "")
     sys.stdout.write(f"已丢弃 {n} 条。\n")
     return 0
 
@@ -829,34 +1042,25 @@ def cmd_session_end(args) -> int:
     conn = _conn()
     raw = _read_stdin_safe()
     payload = _read_hook_payload(raw)
-    agent = args.agent or "cli"
+    agent = ("claude-code" if args.agent == "cli" and payload.get("hook_event_name") == "SessionEnd"
+             else args.agent or "cli")
     session_id = (
         args.session
         or (payload.get("session_id", "") if isinstance(payload, dict) else "")
         or os.environ.get("OWNMEM_SESSION", "")
     )
-    if session_id:
+    if not session_id and not raw:
+        session_id = bridge.read(conn, agent) if agent == "cli" else ""
+    if not session_id:
+        sys.stderr.write("未确认要结束的会话，请指定 --session ID。\n")
+        return 1
+    with db.transaction(conn):
         sessions.touch_session(conn, session_id, agent=agent)
-    else:
-        # 桥接查不到（harness 没传 session_id、或 agent 名对不上）时，
-        # 退到「最近活动的会话」——SessionEnd 的语义就是刚才那个会话结束了，
-        # 而每次召回都会刷新 updated_at，所以最近活动的那条就是它。
-        # 注意顺序：必须先在库里找，再谈新建，否则新建的空会话会把自己选成「最近」。
-        row = conn.execute(
-            "SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        if row:
-            session_id = row["id"]
-            sessions.touch_session(conn, session_id, agent=agent)
-        else:
-            session_id = _resolve_session(args, conn)
-    sessions.end_session(conn, session_id)
-    r = audit.receipt(conn, session_id)
+        sessions.end_session(conn, session_id)
+        r = audit.receipt(conn, session_id)
+        d = None if args.no_digest else digest_mod.save(conn, session_id, agent=agent, note=args.note or "")
     # 沉淀是 SessionEnd 的主要产出：会话一结束就把「干到哪了」写下来，
     # 不指望 agent 记得调用——这正是 v1「19 天零沉淀」的病根。
-    d = None
-    if not args.no_digest:
-        d = digest_mod.save(conn, session_id, agent=agent, note=args.note or "")
     # 顺手跑一次账本晋级（v2 §3.7）。选这个时机是因为它是唯一「不需要人记得」
     # 的时刻：会话刚结束，该被记的已经被记了，正好结算哪些过程账够格升级。
     # 任何异常都不能让 SessionEnd 挂掉——hook 崩了等于这场对话白记。
@@ -871,7 +1075,7 @@ def cmd_session_end(args) -> int:
         return 0
     sys.stdout.write(audit.receipt_text(r) + "\n")
     if d and d.get("skipped"):
-        sys.stdout.write("\n本次会话没有可沉淀的内容（无写入、无召回、也没留要点），未落盘。\n")
+        sys.stdout.write(f"\n{d.get('reason') or '本次会话没有可沉淀的内容'}，未落盘。\n")
     elif d:
         sys.stdout.write(f"\n已沉淀本次会话（项目={d['project'] or '全局'}），下次同项目开局会自动注入：\n")
         sys.stdout.write(d["text"] + "\n")
@@ -910,18 +1114,63 @@ def cmd_gateway(args) -> int:
 
 def cmd_export(args) -> int:
     conn = _conn()
-    store = MemoryStore(conn)
-    data = {
-        "version": __version__,
-        "exported_at": audit.now(),
-        "memories": store.list_active(limit=100000),
-        "trash": store.list_trash(limit=100000),
-    }
+    data = backup.full_export(conn, version=__version__)
     if args.json:
         sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return 0
     for m in data["memories"]:
         sys.stdout.write(f"[{m['id']}] ({m['importance']}/{m['agent']}) {m['content']}\n")
+    return 0
+
+
+def cmd_import(args) -> int:
+    """从全量备份恢复：默认合并（已有的不动），--replace 整本还原。"""
+    conn = _conn()
+    path = Path(args.file)
+    if not path.exists():
+        sys.stdout.write(f"找不到备份文件：{path}\n")
+        return 1
+    try:
+        bundle = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        sys.stdout.write(f"备份文件读不了（不是合法 JSON）：{exc}\n")
+        return 1
+    if args.replace and not args.yes:
+        sys.stdout.write(
+            "整本还原会先清空当前库的记忆、会话、沉淀与审计，再用备份覆盖。\n"
+            "确认要这样做的话，加 --yes 再跑一次。\n"
+        )
+        return 1
+    try:
+        added = backup.import_bundle(conn, bundle, replace=args.replace)
+    except (ValueError, sqlite3.DatabaseError) as exc:
+        sys.stdout.write(f"恢复失败，未修改现有记忆库：{exc}\n")
+        return 1
+    mode = "整本还原" if args.replace else "合并导入（已有条目不动）"
+    sys.stdout.write(
+        f"{mode}完成：记忆 +{added['memories']}、回收站 +{added['trash']}、"
+        f"会话 +{added['sessions']}、沉淀 +{added['digests']}、"
+        f"设置 +{added['settings']}、审计 +{added['audit']}\n"
+    )
+    if not args.replace:
+        sys.stdout.write("提示：审计流水只在 --replace 整本还原时恢复，合并模式不动现有账本。\n")
+    return 0
+
+
+def cmd_backup(args) -> int:
+    """SQLite 在线快照：WAL 模式下也是一致备份，不用停服务。"""
+    conn = _conn()
+    if args.out:
+        dest = Path(args.out)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = db.home_dir() / "backups" / f"ownmem-{stamp}.db"
+    size = backup.backup_file(conn, dest)
+    sys.stdout.write(f"已备份：{dest}（{size} 字节）\n")
+    sys.stdout.write(
+        "恢复方式：JSON 全量备份用 ownmem import；.db 快照在停服务后\n"
+        "直接替换数据目录里的 ownmem.db（连同 -wal/-shm 一起清理）。\n"
+    )
     return 0
 
 
@@ -932,13 +1181,13 @@ def cmd_unreached(args) -> int:
     内容用词太泛，与任何提问都不重叠；或被更长更热的条目长期压在预算之外。
     列出来由人决定是改写、补 tag 还是删除；算法不代做这个决定。
     """
-    from .core.search import _doc_tokens, is_stale
+    from .core.search import is_stale
 
     conn = _conn()
     store = MemoryStore(conn)
     active = [
         m for m in store.all_active()
-        if (m.get("importance") or "") != "always"
+        if (m.get("importance") or "") != "always" and not (m.get("superseded_by") or "")
     ]
     if not active:
         sys.stdout.write("没有可检查的记忆。\n")
@@ -956,12 +1205,27 @@ def cmd_unreached(args) -> int:
         for hit, _sc in store.search(probe, limit=12, count_hits=False):
             hits.add(hit["id"])
 
-    dead = [m for m in active if m["id"] not in hits]
+    # 「探测没问到」不等于「僵尸」：探测句是固定的一组话题，覆盖不到
+    # 用户的真实问法很正常。真正被注入过的（hits>0）说明现实中召得回，
+    # 只是探测句话题没问到——单列一档，别混进僵尸名单吓人。
+    dead = [
+        m for m in active
+        if m["id"] not in hits and int(m.get("hits", 0) or 0) == 0
+    ]
+    uncovered = [
+        m for m in active
+        if m["id"] not in hits and int(m.get("hits", 0) or 0) > 0
+    ]
     stale = [m for m in active if is_stale(m)]
 
     sys.stdout.write(f"活跃记忆 {len(active)} 条（不含 always 常驻）\n")
-    sys.stdout.write(f"可自检召回 {len(active) - len(dead)} 条\n")
-    sys.stdout.write(f"僵尸记忆 {len(dead)} 条（{len(dead)/len(active)*100:.0f}%）\n")
+    sys.stdout.write(f"可自检召回 {len(active) - len(dead) - len(uncovered)} 条\n")
+    sys.stdout.write(f"僵尸记忆 {len(dead)} 条（{len(dead)/len(active)*100:.0f}%，探测问不到且从未被注入）\n")
+    if uncovered:
+        sys.stdout.write(
+            f"探测未覆盖 {len(uncovered)} 条（实际被召回过，不是僵尸，"
+            f"只是探测句话题没问到；可用 --probe 补自己的高频问法）\n"
+        )
     sys.stdout.write(f"过期快照 {len(stale)} 条（带时间锚点且已超过保质期）\n\n")
 
     if dead:
@@ -993,18 +1257,6 @@ DEFAULT_PROBES = [
 ]
 
 
-def _selftest_queries(mem: dict) -> list[str]:
-    """用记忆自身的显著词构造探测 query，检验它是否可检索。"""
-    from .core.search import _doc_tokens
-
-    toks = _doc_tokens(mem)
-    if not toks:
-        return []
-    # 取最长的几个词（信息量最大），拼 2~3 个探测句
-    toks = sorted(set(toks), key=len, reverse=True)[:6]
-    return [" ".join(toks[:3]), " ".join(toks[3:6]) or " ".join(toks[:3])]
-
-
 def cmd_doctor(args) -> int:
     """自检：数据目录、SQLite、MCP stdio 服务是否到位。"""
     conn = _conn()
@@ -1014,7 +1266,6 @@ def cmd_doctor(args) -> int:
     sys.stdout.write(f"数据库：{db.db_path()}（存在={db.db_path().exists()}）\n")
     s = MemoryStore(conn).stats()
     sys.stdout.write(f"记忆：{s['active']} 条，容量 {s['capacity']}，回收站 {s['trashed']}\n")
-    sid = _resolve_session(args, conn) if getattr(args, "session", "") else ""
     st = policy.staged_stats(conn)
     staged_desc = (
         f"{st['items']} 条 / {st['sessions']} 个会话"
@@ -1024,9 +1275,9 @@ def cmd_doctor(args) -> int:
     )
     sys.stdout.write(f"待定区：{staged_desc}\n")
 
-    # ---- 注意力健康：召回预算是定额的，堆得多了自然会稀释 ----
+    # ---- 注意力健康：召回预算是定额的，只统计现行有效条目（跳过已被取代作废的历史条） ----
     rows = conn.execute(
-        "SELECT importance, status, content FROM memories WHERE status='active'"
+        "SELECT importance, status, content FROM memories WHERE status='active' AND superseded_by=''"
     ).fetchall()
     total_chars = 0
     by_imp: dict[str, list[int]] = {}
@@ -1046,8 +1297,8 @@ def cmd_doctor(args) -> int:
     always_budget = recall_mod._budget(conn, "always_budget", recall_mod.DEFAULT_ALWAYS_BUDGET)
     related_budget = recall_mod._budget(conn, "recall_budget", recall_mod.DEFAULT_CHAR_BUDGET)
     sys.stdout.write(
-        f"注意力：常驻预算 {always_budget} 字 + 相关预算 {related_budget} 字 "
-        f"= 每轮上限 {always_budget + related_budget} 字\n"
+        f"注意力：场景规则额度 {always_budget} 字，相关记忆额度 {related_budget} 字。"
+        "无条件规则和首条相关记忆的超额情况可在逐轮审计查看。\n"
     )
     sys.stdout.write(
         f"         库里 active {len(rows)} 条 / {total_chars} 字"
@@ -1059,13 +1310,23 @@ def cmd_doctor(args) -> int:
                 f"           {imp:9} {len(by_imp[imp]):>3} 条 / {sum(by_imp[imp]):>6} 字\n"
             )
     if longies:
+        # 体检这句话必须说现在的事实：召回早就改成默认完整注入（recall_preview=0），
+        # 长条目不会再被「截断」，而是整条进预算——超长真正的代价是占额度，
+        # 把别的条目挤出去，以及 BM25 长度归一化让它系统性吃亏。
+        preview_now = recall_mod._preview_len(conn)
+        if preview_now > 0:
+            tail = f"（当前 recall_preview={preview_now}，注入时会被截断，最要命的半句可能在尾巴上）"
+        else:
+            tail = "（当前 recall_preview=0，注入不截断；但长条目整条占预算，会把别的条目挤出去）"
         sys.stdout.write(
-            f"         超 {PREVIEW_LEN} 字的 {len(longies)} 条"
-            f"（会被预览截断，最要命的半句可能在尾巴上）：\n"
+            f"         超 {PREVIEW_LEN} 字的 {len(longies)} 条{tail}：\n"
         )
         for n, imp, c in longies[:3]:
             sys.stdout.write(f"           [{imp}] {n} 字 {c[:36]}…\n")
-        sys.stdout.write("         建议：ownmem unreached 查僵尸记忆，ownmem edit <id> 改写或压缩。\n")
+        sys.stdout.write(
+            "         建议：ownmem unreached 查僵尸记忆，ownmem duplicates 查重复，"
+            "ownmem edit <id> 改写或压缩。\n"
+        )
 
     # ---- 治理健康（v2 P1）：账本会不会烂，看这四个数 ----
     st = MemoryStore(conn).stats()
@@ -1088,6 +1349,17 @@ def cmd_doctor(args) -> int:
         )
     sys.stdout.write("       账本晋级：ownmem upgrade --dry-run　｜　注入预算：ownmem budget\n")
 
+    # 写入判重只管「新的能不能进」，历史欠账得靠体检兜底。这里只报数，
+    # 原文与裁决建议交给 ownmem duplicates，别把 doctor 撑成一屏长报告。
+    dup_rep = dedup.scan(conn, low=dedup.LOW_SIM, include_unlinked_only=True)
+    if dup_rep["pairs"]:
+        sys.stdout.write(
+            f"       存量重复：{len(dup_rep['pairs'])} 组近似记忆未挂取代链"
+            f"（ownmem duplicates 看原文并裁决）\n"
+        )
+    else:
+        sys.stdout.write("       存量重复：0 组（未挂链的近似记忆）\n")
+
     sys.stdout.write(f"Python：{sys.version.split()[0]}\n")
     sys.stdout.write("MCP stdio 自检：")
     try:
@@ -1095,6 +1367,62 @@ def cmd_doctor(args) -> int:
         sys.stdout.write(f"OK（自带零依赖实现，{len(TOOLS)} 个工具，无需第三方 mcp 包）\n")
     except Exception as exc:  # noqa: BLE001
         sys.stdout.write(f"失败：{exc}\n")
+    return 0
+
+
+def cmd_setup(args) -> int:
+    from .onboarding import client_config
+
+    if args.client == "codex":
+        print("把下面的 TOML 加入 Codex config.toml。", file=sys.stderr)
+        if args.hooks:
+            print("把后面的 JSON 合并到 Codex hooks.json，然后在客户端信任新增 hook。", file=sys.stderr)
+    else:
+        print("把第一段 JSON 合并到 Claude Code 的 MCP 配置。", file=sys.stderr)
+        if args.hooks:
+            print("把后面的 JSON 合并到 Claude Code 的 settings.json。", file=sys.stderr)
+    print(client_config(args.client, args.hooks))
+    return 0
+
+
+def cmd_categories(args) -> int:
+    with closing(_conn()) as conn:
+        counts = MemoryStore(conn).category_counts()
+    for key, label in categories.LABELS.items():
+        print(f"{key:15} {label}  {counts[key]} 条")
+    return 0
+
+
+def cmd_categorize(args) -> int:
+    with closing(_conn()) as conn:
+        try:
+            changed = MemoryStore(conn).categorize(args.ids, args.category, agent=args.agent)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    print(f"已将 {changed} 条记忆归入「{categories.LABELS[args.category]}」。")
+    return 0
+
+
+def cmd_category_scope(args) -> int:
+    with closing(_conn()) as conn:
+        sid = _resolve_session(args, conn)
+        try:
+            if args.clear or args.categories is not None:
+                allowed = sessions.set_categories(conn, sid, "" if args.clear else args.categories, agent=args.agent)
+            else:
+                allowed = sessions.get_categories(conn, sid)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    print(f"{sid} 可读分类：" + (", ".join(allowed) or "全部"))
+    return 0
+
+
+def cmd_demo(args) -> int:
+    from .onboarding import demo
+
+    demo(args.port, open_browser=not args.no_browser)
     return 0
 
 
@@ -1115,12 +1443,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp)
     sp.set_defaults(agent="")  # 留空：hook 模式下默认 claude-code，否则 cli
     sp.add_argument("--prompt", default="", help="用户输入（不传则从 stdin 读）")
-    sp.add_argument("--hook", choices=["none", "claude"], default="none",
-                    help="claude：按 Claude Code UserPromptSubmit hook 协议输出 JSON")
+    sp.add_argument("--hook", choices=["none", "claude", "codex"], default="none",
+                    help="按宿主 UserPromptSubmit hook 协议输出 JSON")
     sp.add_argument("--limit", type=int, default=6)
     sp.add_argument("--project", default="", help="按项目过滤（默认取会话归属）")
     sp.add_argument("--json", action="store_true")
     sp.add_argument("--verbose", action="store_true")
+    sp.add_argument("--preview", action="store_true", help="只读预览，不更新命中、会话或审计")
     sp.set_defaults(func=cmd_recall)
 
     sp = sub.add_parser("mode", help="查看/切换记忆模式（normal/incognito/blank/ghost）")
@@ -1149,6 +1478,18 @@ def build_parser() -> argparse.ArgumentParser:
                     help="跨项目查（默认只看当前项目+全局）")
     sp.set_defaults(func=cmd_divergence)
 
+    sp = sub.add_parser("duplicates", help="存量重复体检：找出库里长得差不多的记忆（只报告，不自动改）")
+    add_common(sp, session=False)
+    sp.add_argument("--min", type=float, default=dedup.LOW_SIM, dest="min",
+                    help=f"相似度下限，默认 {dedup.LOW_SIM}（与写入判重阈值一致）")
+    sp.add_argument("--since", default="", help="只看该日期之后写入的条目，如 2026-11-01")
+    sp.add_argument("--project", default="", help="只看该项目 + 全局记忆")
+    sp.add_argument("--unlinked", action="store_true", help="只显示未挂取代链的真冗余")
+    sp.add_argument("--topics", action="store_true", help="附加同主题聚集/同日扎堆/超长条目报告")
+    sp.add_argument("--full", action="store_true", help="打印全文，不截断预览")
+    sp.add_argument("--json", action="store_true", help="输出 JSON，供脚本消费")
+    sp.set_defaults(func=cmd_duplicates)
+
     sp = sub.add_parser("status", help="当前状态")
     add_common(sp)
     sp.set_defaults(func=cmd_status)
@@ -1162,6 +1503,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kind", default="conclusion", choices=list(VALID_KINDS),
                     help="三本账：conclusion=结论 / process=过程 / pitfall=踩坑")
     sp.add_argument("--project", default="", help="归属项目（默认取会话归属，空=全局）")
+    sp.add_argument("--category", choices=["auto", *categories.LABELS], default="auto", help="记忆用途分类，默认自动判断")
+    sp.add_argument("--evidence", default="", help="来源记忆 ID，逗号分隔")
+    sp.add_argument("--effective-on", default="", help="生效日期 YYYY-MM-DD")
     sp.add_argument("--supersedes", default="", metavar="ID",
                     help="这条新记忆推翻了哪条旧记忆（自动挂取代链，旧条作废但保留）")
     sp.add_argument("--force", action="store_true", help="绕过隐身闸门（用户显式操作）")
@@ -1176,10 +1520,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("edit", help="就地改写一条记忆（不留平行副本）")
     add_common(sp)
     sp.add_argument("id")
-    sp.add_argument("content")
+    sp.add_argument("content", nargs="?", default=None, help="新内容（可省略，仅改标签或重要度）")
     sp.add_argument("--tags", default="")
+    sp.add_argument("--evidence", help="替换来源记忆 ID 列表，空字符串清空")
+    sp.add_argument("--effective-on", help="修改生效日期，空字符串清空")
+    sp.add_argument("--category", choices=categories.LABELS, help="修改用途分类")
+    sp.add_argument("--clear-tags", action="store_true", dest="clear_tags", help="清空标签")
     sp.add_argument("--importance", default="", choices=["always", "critical", "high", "normal", "low"])
     sp.set_defaults(func=cmd_edit)
+
+    sp = sub.add_parser("retag", help="改记忆的项目归属（带审计，常驻规则需 --force）")
+    add_common(sp)
+    sp.add_argument("ids", nargs="+", help="记忆 id（可多个）")
+    sp.add_argument("--project", default="", help="目标项目名")
+    sp.add_argument("--global", dest="to_global", action="store_true",
+                    help="退回全局（空参数在 Windows 命令行里传不进来，用这个）")
+    sp.add_argument("--force", action="store_true", help="连常驻规则（always）一起改")
+    sp.set_defaults(func=cmd_retag)
 
     sp = sub.add_parser("search", help="检索记忆")
     add_common(sp)
@@ -1190,6 +1547,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project", default="", help="只搜该项目（含全局记忆）")
     sp.add_argument("--kind", default="", choices=[""] + list(VALID_KINDS),
                     help="只搜某本账")
+    sp.add_argument("--category", choices=categories.LABELS, default="")
     sp.add_argument("--full", action="store_true")
     sp.add_argument("--superseded", action="store_true",
                     help="连已被取代的旧结论一起搜（考古用，默认不出现）")
@@ -1203,6 +1561,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--agent-filter", default="", dest="agent_filter")
     sp.add_argument("--importance", default="")
     sp.add_argument("--kind", default="", choices=[""] + list(VALID_KINDS))
+    sp.add_argument("--category", choices=categories.LABELS, default="")
     sp.add_argument("--project", default="")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_list)
@@ -1223,11 +1582,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tags", default="")
     sp.add_argument("--source", default="")
     sp.add_argument("--project", default="", help="默认沿用旧条的项目归属")
+    sp.add_argument("--evidence", default="", help="来源记忆 ID，逗号分隔")
+    sp.add_argument("--effective-on", default="", help="生效日期 YYYY-MM-DD")
     sp.set_defaults(func=cmd_supersede)
+
+    sp = sub.add_parser("link", help="给两条已存在的记忆挂取代链（不写新条、不删数据）")
+    add_common(sp, session=False)
+    sp.add_argument("old", help="被取代的旧记忆 id")
+    sp.add_argument("new", help="取代它的新记忆 id")
+    sp.set_defaults(func=cmd_link)
 
     sp = sub.add_parser("chain", help="看一条记忆的取代链（推翻了谁 / 又被谁推翻）")
     add_common(sp, session=False)
     sp.add_argument("id")
+    sp.add_argument("--at", help="显示指定日期生效的历史版本 YYYY-MM-DD")
     sp.set_defaults(func=cmd_chain)
 
     sp = sub.add_parser("upgrade", help="把反复被用到的过程账晋级为结论账")
@@ -1275,6 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("promote", help="把待定区条目写入长期记忆")
     add_common(sp)
     sp.add_argument("--ids", default="")
+    sp.add_argument("--category", choices=categories.LABELS, default="", help="保存时覆盖分类")
     sp.add_argument("--content", action="append", default=[])
     sp.add_argument("--importance", default="normal")
     sp.set_defaults(func=cmd_promote)
@@ -1323,6 +1692,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--default", action="store_true", help="同时设为新会话的默认项目")
     sp.set_defaults(func=cmd_project)
 
+    sp = sub.add_parser("categories", help="查看记忆分类和各分类条数")
+    sp.set_defaults(func=cmd_categories)
+
+    sp = sub.add_parser("categorize", help="批量调整记忆分类")
+    add_common(sp, session=False)
+    sp.add_argument("category", choices=categories.LABELS)
+    sp.add_argument("ids", nargs="+")
+    sp.set_defaults(func=cmd_categorize)
+
+    sp = sub.add_parser("category-scope", help="查看或限定会话可用的记忆分类")
+    add_common(sp)
+    group = sp.add_mutually_exclusive_group()
+    group.add_argument("categories", nargs="?", help="逗号分隔的分类")
+    group.add_argument("--clear", action="store_true", help="允许读取所有分类")
+    sp.set_defaults(func=cmd_category_scope)
+
     sp = sub.add_parser("digest", help="会话沉淀：查看/生成「上次干到哪了」")
     add_common(sp)
     sp.add_argument("--list", action="store_true", help="列出最近的沉淀")
@@ -1349,16 +1734,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--port", type=int, default=8790)
     sp.add_argument("--upstream", default="",
-                    help="真实模型 API base，如 https://token.sensenova.cn/v1（或设 OWNMEM_UPSTREAM）")
+                    help="真实模型 API base，如 https://api.openai.com/v1（或设 OWNMEM_UPSTREAM）")
     sp.add_argument("--agent", default="", help="本网关实例服务的 agent 名（写进审计归属）")
     sp.add_argument("--prefix", default="/v1", help="对外暴露的路径前缀，默认 /v1")
     sp.add_argument("--db", default="", help="OwnMem 数据库路径，默认用全局数据目录")
     sp.set_defaults(func=cmd_gateway)
 
-    sp = sub.add_parser("export", help="导出全部记忆")
+    sp = sub.add_parser("export", help="全量导出：记忆/回收站/审计/会话/沉淀/设置（--json）")
     add_common(sp, session=False)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("import", help="从全量备份恢复（默认合并；--replace --yes 整本还原）")
+    sp.add_argument("file", help="ownmem export --json 导出的文件")
+    sp.add_argument("--replace", action="store_true", help="清空当前库后整本还原（含审计）")
+    sp.add_argument("--yes", action="store_true", help="确认整本还原的破坏性操作")
+    sp.set_defaults(func=cmd_import)
+
+    sp = sub.add_parser("backup", help="SQLite 在线快照到 backups/（不用停服务）")
+    sp.add_argument("--out", default="", help="备份文件路径，默认 数据目录/backups/ownmem-时间戳.db")
+    sp.set_defaults(func=cmd_backup)
 
     sp = sub.add_parser("unreached", help="僵尸记忆体检：列出怎么问都召不回来的记忆")
     sp.add_argument("--probe", default="", help="追加探测词，逗号分隔（会用\n这些词模拟真实提问来测召回）")
@@ -1369,6 +1764,16 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(sp, session=False)
     sp.set_defaults(func=cmd_doctor)
 
+    sp = sub.add_parser("setup", help="输出客户端接入配置")
+    sp.add_argument("client", choices=["codex", "claude"])
+    sp.add_argument("--hooks", action="store_true", help="同时输出自动召回与会话结束 hook")
+    sp.set_defaults(func=cmd_setup)
+
+    sp = sub.add_parser("demo", help="用合成数据打开独立审计台")
+    sp.add_argument("--port", type=int, default=8788)
+    sp.add_argument("--no-browser", action="store_true")
+    sp.set_defaults(func=cmd_demo)
+
     return p
 
 
@@ -1378,6 +1783,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except bridge.SessionBindingError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     except KeyboardInterrupt:
         return 130
 

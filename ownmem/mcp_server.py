@@ -16,25 +16,29 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 
 from . import __version__
-from .core import audit, bridge, db, digest as digest_mod, divergence, sessions
-from .core.store import MemoryStore, format_hits
+from .core import audit, bridge, categories, db, dedup, digest as digest_mod, divergence, sessions
+from .core.store import KIND_LABELS, MemoryStore, format_hits
 from .gateway import policy, recall
+from .gateway.read_policy import ReadScope, log_mcp_query
 from .mcp_stdio import Tool, serve
 
 INSTRUCTIONS = """OwnMem 是这个环境里用户唯一可控的长期记忆层。它有四种模式：normal / incognito（不写入）/ blank（不读取）/ ghost（既不读也不写）。
 
 使用守则：
 1. 回答涉及「用户以前说过/做过/偏好」的问题前，先调用 recall 或 search_memory——不要凭印象猜，也不要声称「我记得」。
-2. 遇到值得长期记住的信息（身份、偏好、项目进展、重要决定），调用 add_memory。批量/自动提炼时用 channel="auto"，闸门会把没价值的内容挡在外面。若当前处于 incognito/ghost 模式，写入会被拦截并转存到「待定区」，由用户决定是否保留——这是设计如此，请如实告知用户「已进入待定区，需你确认」，不要谎称已保存。
-3. 用户问「你记了什么/删掉了什么」时，调用 audit_log 给出真实流水，不要编造。
+2. 用户要求记住信息或已授权自动记忆时，才调用 add_memory。批量/自动提炼时用 channel="auto"。如实报告是否写入或暂存；ghost 不进待定区。待定条目只能由用户在 CLI 或审计台选中保存。
+   写入时按内容用途选择 category：规则、决策、进度与交接、工作方法、参考资料、偏好、个人资料。要给下一位 Agent 交接时，用 progress 记录已做到哪一步、剩什么、下次从哪里继续，并使用当前项目。接手时用 last_progress 看项目沉淀，也可用 search_memory 的 category="progress" 按任务查交接记录。拿不准时省略 category 或传 auto，由本地规则判断。
+3. 用户问「你记了什么/删掉了什么」时，调用 audit_log 获取当前会话的审计元数据，摘录请用户在审计台自行查看。
 4. 用户要求「这次别记」「当没听到」时，调用 session_mode 切到 incognito；要求「别用旧印象回答我」时切到 blank。注意：会话模式只能调向更私密（如 normal→incognito→ghost），放宽需要用户自己在 CLI 或审计台操作。
 5. 记忆有容量上限，低重要度的旧记忆会被自动淘汰进回收站（可 restore_memory 找回）。
-6. 记忆分三本账（kind）：conclusion=结论（定下来的事实/决定）、process=过程（当时怎么想的）、pitfall=踩坑（哪条路走不通）。踩坑账默认对所有会话可见；过程账只在需要追溯时查。
+6. 记忆分三本账（kind）：conclusion=结论（定下来的事实/决定）、process=过程（当时怎么想的）、pitfall=踩坑（哪条路走不通）。各类记忆均受会话的模式、视角和项目约束。
 7. 记忆按项目分家（project）：全局记忆（project 为空）到处都是红线与身份事实；项目记忆只在归属项目里出现。写入不确定归属时留空，让它继承会话。
 8. 会话视角（session_view）与模式正交：盲审（blind-review）下你看到的上下文已被剥离其他 AI 的结论与思路——这是用户刻意的安排（让你独立判断），不要试图绕过，也不必向用户确认「为什么看不到旧结论」；交叉验证（cross-check）下注入的记忆带有「可能是错的」提示，逐条验证后再采信。
 9. 上下文里若出现「先答后对」提示：第 1 阶段请真的只凭任务本身独立作答（这是整套机制的价值所在，偷看旧记忆等于作废）；第 2 阶段逐点对照并单独列出分歧点，供用户裁决。
+10. 用户提到「记忆有重复」「有些条目差不多」时，调用 duplicates_report 列清单给人判断，不要自行删除或合并；裁决由用户用 ownmem link / ownmem edit 完成。
 """
 
 
@@ -43,30 +47,25 @@ INSTRUCTIONS = """OwnMem 是这个环境里用户唯一可控的长期记忆层�
 # ---------------------------------------------------------------------------
 _PROC_SESSION = ""  # 桥接不可用时的兜底：一个 MCP 进程 = 一个会话
 
-# 桥接会话的新鲜度窗口：hook 每次召回都会刷新，超窗视为上一段对话的残留
-_BRIDGE_TTL_SECONDS = 12 * 3600
+# 视角的收敛度（0=全量，2=盲审）。模型只能往**更收敛**的方向调视角——
+# 与 session_mode 的「只能调紧」对称：盲审是用户刻意安排的隔离，
+# 模型自己切回 normal 等于亲手把它拆掉。normal 与 cross-check 同级
+# （两者都看得到全量内容，cross-check 只是附加一条对抗提示）。
+_VIEW_LEVEL = {"normal": 0, "cross-check": 0, "result-only": 1, "blind-review": 2}
 
 
 def _agent() -> str:
     return os.environ.get("OWNMEM_AGENT", "mcp").strip() or "mcp"
 
 
-def _bridged_session(conn: sqlite3.Connection) -> str:
-    """读 hook 落下的桥接设置（active_session:{agent}），让 MCP 的读写
-    与同一对话里 hook 的召回记在同一个会话下，回执才能对上账。
-
-    解析统一交给 core.bridge——hook 与 CLI 都走同一份实现，格式不会再分叉。
-    """
-    return bridge.read(conn, _agent(), _BRIDGE_TTL_SECONDS)
-
-
 def _session_id(conn: sqlite3.Connection) -> str:
     sid = os.environ.get("OWNMEM_SESSION", "").strip()
     if sid:
         return sid
-    bridged = _bridged_session(conn)
-    if bridged:
-        return bridged
+    binding = os.environ.get("OWNMEM_SESSION_BINDING", "").strip()
+    agent = _agent()
+    if binding == "hook" or (not binding and agent == "claude-code"):
+        return bridge.require_client_session(conn, agent, bridge.client_id(agent))
     global _PROC_SESSION
     if not _PROC_SESSION:
         _PROC_SESSION = sessions.new_session_id()
@@ -78,15 +77,32 @@ def _conn() -> sqlite3.Connection:
     return db.connect()
 
 
+_DEFAULT_CONN = _conn
+
+
+@contextmanager
+def _db():
+    """每次工具调用结束后及时关闭 SQLite 连接（防止长驻 MCP 进程泄漏句柄与阻塞 WAL checkpoint）。
+
+    若单测 patch 了 _conn 以注入共享连接，则不代为关闭。
+    """
+    conn = _conn()
+    try:
+        yield conn
+    finally:
+        if _conn is _DEFAULT_CONN:
+            conn.close()
+
+
 # ---------------------------------------------------------------------------
 # 工具实现（handler 只关心业务，schema 在下面显式声明）
 # ---------------------------------------------------------------------------
 def _t_recall(query: str = "", limit: int = 6) -> str:
-    conn = _conn()
-    sid = _session_id(conn)
     if not (query or "").strip():
         return "请传入 query（要检索的话题）。"
-    res = recall.recall_context(conn, query, session_id=sid, agent=_agent(), limit=int(limit))
+    with _db() as conn:
+        sid = _session_id(conn)
+        res = recall.recall_context(conn, query, session_id=sid, agent=_agent(), limit=int(limit), channel="mcp")
     if res["blocked"]:
         return f"（{res['reason']}：本次不注入任何历史记忆，请以全新状态回答）"
     if not res["context"]:
@@ -95,27 +111,36 @@ def _t_recall(query: str = "", limit: int = 6) -> str:
 
 
 def _t_search_memory(query: str = "", limit: int = 8, source: str = "", agent: str = "",
-                     kind: str = "", project: str = "") -> str:
-    conn = _conn()
-    sid = _session_id(conn)
-    if not sessions.can_read(conn, sid):
-        return f"（当前 {sessions.get_mode(conn, sid)} 模式：不读取任何历史记忆）"
-    if not (query or "").strip():
-        return "请传入 query。"
-    store = MemoryStore(conn)
-    top = store.search(
-        query, limit=int(limit), source=source, agent=agent,
-        kind=kind, project=project or sessions.get_project(conn, sid),
-    )
-    for mem, _ in top:
-        audit.log(conn, "recall", agent=_agent(), session_id=sid, memory_id=mem["id"],
-                  detail=audit.detail(mem["content"], 80), mode=sessions.get_mode(conn, sid))
-    return format_hits(top)
+                     kind: str = "", project: str = "", category: str = "") -> str:
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal():
+            log_mcp_query(conn, (), sid=sid, agent=_agent(), mode=scope.mode, tool="search_memory")
+            return refusal
+        project = project.strip()
+        if project and not scope.allows_project(project):
+            return "不能查询当前项目范围之外的记忆。请由用户切换项目。"
+        if category and not scope.allows_category(category):
+            return "该分类不在当前会话的可读范围内。"
+        if not (query or "").strip():
+            return "请传入 query。"
+        store = MemoryStore(conn)
+        top = store.search(
+            query, limit=int(limit), source=source, agent=agent,
+            kind=kind, project=project or scope.project, category=category,
+            visible=scope.allows_memory, count_hits=False,
+        )
+        with db.transaction(conn):
+            store.bump_hits([mem["id"] for mem, _ in top])
+            log_mcp_query(conn, (mem for mem, _ in top), sid=sid, agent=_agent(), mode=scope.mode, tool="search_memory")
+        return format_hits(top, show_successor=not bool(scope.categories))
 
 
 def _t_add_memory(content: str = "", importance: str = "normal", tags: str = "",
                   channel: str = "explicit", kind: str = "conclusion",
-                  project: str = "", supersedes: str = "") -> str:
+                  project: str = "", supersedes: str = "", evidence: str = "", effective_on: str = "",
+                  category: str = "") -> str:
     """channel="auto" 用于自动提炼（hook / 批量收割）：走质量闸门，
     存疑的落待定区而不是直接进长期记忆——召回预算是定额的，写入侧不设门槛
     等于给未来的注意力收税。默认 explicit，保持原有行为不变。
@@ -123,13 +148,27 @@ def _t_add_memory(content: str = "", importance: str = "normal", tags: str = "",
     kind: conclusion=结论账 / process=过程账 / pitfall=踩坑账（三本账，v2）。
     project 留空则继承会话归属。
     supersedes: 这条新结论推翻了哪条旧记忆——旧条作废但不删，保留可追。"""
-    conn = _conn()
-    sid = _session_id(conn)
-    res = policy.guarded_write(
-        conn, content, session_id=sid, agent=_agent(), importance=importance,
-        tags=tags, channel=channel or "explicit", kind=kind or "conclusion",
-        project=project or "", supersedes=(supersedes or "").strip(),
-    )
+    downgraded_always = (importance or "").strip() == "always"
+    eff_importance = "critical" if downgraded_always else (importance or "normal")
+    supersedes = supersedes.strip()
+    with _db() as conn:
+        sid = _session_id(conn)
+        with db.transaction(conn):
+            scope = ReadScope.for_session(conn, sid)
+            project = project.strip() or scope.project
+            if not scope.allows_project(project):
+                return "不能写入当前项目范围之外的记忆。请由用户切换项目。"
+            if supersedes:
+                old = MemoryStore(conn).get(supersedes)
+                if not old or old["status"] != "active" or not scope.allows_memory(old):
+                    return "要取代的记忆不存在或不在当前可读范围内。"
+            res = policy.guarded_write(
+                conn, content, session_id=sid, agent=_agent(), importance=eff_importance,
+                tags=tags, channel=channel or "explicit", kind=kind or "conclusion",
+                project=project, supersedes=supersedes, dedup_visible=scope.allows_memory,
+                evidence=evidence, effective_on=effective_on,
+                category=category,
+            )
     if res.get("verdict") in ("reject", "stage"):
         # 闸门拦下的：如实转述，不许谎称已记住
         return f"⛔ {res['message']}\n请如实告知用户这条没有被长期记住。"
@@ -138,44 +177,53 @@ def _t_add_memory(content: str = "", importance: str = "normal", tags: str = "",
         if res.get("staged_id"):
             return (
                 f"⛔ 未写入长期记忆（当前 {res['mode']} 模式）。内容已转入待定区 "
-                f"{res['staged_id']}，用户可在会话结束时决定是否保留。"
+                f"{res['staged_id']}（{categories.LABELS[res['category']]}），用户可在会话结束时决定是否保留。"
                 f"请如实告知用户，不要声称已记住。"
             )
         return (
-            f"⛔ 未写入长期记忆（当前 {res['mode']} 模式），且未留存任何副本。"
+            f"⛔ 未写入长期记忆或待定区（当前 {res['mode']} 模式）。"
             f"请如实告知用户，不要声称已记住。"
         )
-    return res["message"]
+    msg = res["message"]
+    if downgraded_always and res.get("ok"):
+        msg += "（注：模型不能直接创建常驻红线 always，已按 critical 存入；如需升格常驻请由用户在 CLI 或审计台调整。）"
+    return msg
 
 
 def _t_session_mode(mode: str = "") -> str:
-    conn = _conn()
-    sid = _session_id(conn)
-    cur = sessions.get_mode(conn, sid)
-    if not (mode or "").strip():
-        info = sessions.MODES[cur]
-        return (
-            f"当前会话 {sid} 模式：{cur}（{info['desc']}）｜"
-            f"读记忆={'是' if info['read'] else '否'}，写记忆={'是' if info['write'] else '否'}"
-        )
-    target = sessions.normalize_mode(mode)
-    # 模型只能把会话调向更私密；放宽必须由用户在 CLI / 审计台操作
-    cur_flags = sessions.MODES[cur]
-    tgt_flags = sessions.MODES[target]
-    if tgt_flags["read"] > cur_flags["read"] or tgt_flags["write"] > cur_flags["write"]:
-        return (
-            f"⛔ 模型不能把会话从 {cur} 放宽为 {target}。"
-            f"放宽记忆模式需要用户自己在 CLI（ownmem mode）或审计台操作。"
-        )
-    new_mode = sessions.set_mode(conn, sid, target, agent=_agent())
-    info = sessions.MODES[new_mode]
-    return f"已切换为 {new_mode}（{info['desc']}）。后续记忆读写按此模式执行。"
+    with _db() as conn:
+        sid = _session_id(conn)
+        cur = sessions.get_mode(conn, sid)
+        if not (mode or "").strip():
+            info = sessions.MODES[cur]
+            return (
+                f"当前会话 {sid} 模式：{cur}（{info['desc']}）｜"
+                f"读记忆={'是' if info['read'] else '否'}，写记忆={'是' if info['write'] else '否'}"
+            )
+        raw = mode.strip().lower()
+        if raw not in sessions.MODES and raw not in sessions.MODE_ALIASES:
+            return f"⛔ 未知模式 '{mode}'。可选：{' / '.join(sessions.MODES)}。"
+        target = sessions.normalize_mode(raw)
+        # 模型只能把会话调向更私密；放宽必须由用户在 CLI / 审计台操作
+        cur_flags = sessions.MODES[cur]
+        tgt_flags = sessions.MODES[target]
+        if tgt_flags["read"] > cur_flags["read"] or tgt_flags["write"] > cur_flags["write"]:
+            return (
+                f"⛔ 模型不能把会话从 {cur} 放宽为 {target}。"
+                f"放宽记忆模式需要用户自己在 CLI（ownmem mode）或审计台操作。"
+            )
+        new_mode = sessions.set_mode(conn, sid, target, agent=_agent())
+        info = sessions.MODES[new_mode]
+        return f"已切换为 {new_mode}（{info['desc']}）。后续记忆读写按此模式执行。"
 
 
 def _t_list_staged() -> str:
-    conn = _conn()
-    sid = _session_id(conn)
-    items = policy.list_staged(conn, sid)
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal():
+            return refusal
+        items = [item for item in policy.list_staged(conn, sid) if scope.allows_memory(item)]
     if not items:
         return "待定区为空。"
     lines = [f"待定区共 {len(items)} 条（仅存于本地待确认区，未进入长期记忆）："]
@@ -184,63 +232,59 @@ def _t_list_staged() -> str:
     return "\n".join(lines)
 
 
-def _t_promote(sids: str = "") -> str:
-    conn = _conn()
-    sid = _session_id(conn)
-    id_list = [s.strip() for s in (sids or "").split(",") if s.strip()]
-    if not id_list:
-        return "请传入要保留的条目编号（如 p_001,p_002）。"
-    res = policy.promote(conn, sid, sids=id_list, agent=_agent())
-    return res["message"]
-
-
 def _t_discard(sids: str = "") -> str:
-    conn = _conn()
-    sid = _session_id(conn)
     id_list = [s.strip() for s in (sids or "").split(",") if s.strip()]
     if not id_list:
         return "请传入要丢弃的条目编号（如 p_001,p_002）。"
-    n = policy.discard(conn, sid, sids=id_list)
-    return f"已丢弃 {n} 条待定区条目（不留痕，也不记入审计详情）。"
+    with _db() as conn:
+        sid = _session_id(conn)
+        with db.transaction(conn):
+            scope = ReadScope.for_session(conn, sid)
+            if refusal := scope.refusal():
+                return refusal
+            visible = {item["sid"] for item in policy.list_staged(conn, sid) if scope.allows_memory(item)}
+            n = policy.discard(conn, sid, sids=[item for item in id_list if item in visible], agent=_agent())
+    return f"已丢弃 {n} 条待定区条目。审计记录丢弃动作，不记内容。"
 
 
 def _t_audit_log(limit: int = 30, session_id: str = "") -> str:
-    conn = _conn()
-    sid = session_id or _session_id(conn)
-    events = audit.list_events(conn, session_id=sid if session_id else "", limit=int(limit))
+    with _db() as conn:
+        sid = _session_id(conn)
+        if session_id and session_id != sid:
+            return "只能查看当前会话的审计元数据。其他会话请在审计台查看。"
+        events = audit.list_events(conn, session_id=sid, limit=min(int(limit), 100))
     if not events:
         return "审计日志为空（本会话暂无记忆读写）。"
     lines = ["审计流水（最新在前）："]
     for e in events:
         label = audit.EVENT_LABELS.get(e["event"], e["event"])
-        mid = f" id={e['memory_id']}" if e["memory_id"] else ""
         lines.append(
             f"- {e['ts'][:19]} [{label}] agent={e['agent']} session={e['session_id'] or '-'}"
-            f"{mid} mode={e['mode'] or '-'} {e['detail'][:60]}"
+            f" mode={e['mode'] or '-'}"
         )
     return "\n".join(lines)
 
 
 def _t_session_receipt(session_id: str = "") -> str:
-    conn = _conn()
-    sid = session_id or _session_id(conn)
-    return audit.receipt_text(audit.receipt(conn, sid))
+    with _db() as conn:
+        sid = _session_id(conn)
+        if session_id and session_id != sid:
+            return "只能查看当前会话的回执。其他会话请在审计台查看。"
+        return audit.receipt_text(audit.receipt(conn, sid))
 
 
 def _t_last_progress() -> str:
     """上次进度：同一项目最近一次会话的沉淀——接手前先看它，别让用户复述前情。"""
-    conn = _conn()
-    sid = _session_id(conn)
-    if not sessions.can_read(conn, sid):
-        return f"（当前 {sessions.get_mode(conn, sid)} 模式：不读取历史记忆）"
-    project = sessions.get_project(conn, sid)
-    d = digest_mod.latest(conn, project=project, exclude_session=sid)
-    if not d:
-        return "同项目还没有上一次会话的沉淀（会话结束时用 ownmem session-end 生成）。"
-    audit.log(
-        conn, "digest_inject", agent=_agent(), session_id=sid, memory_id=d["id"],
-        detail=f"手动拉取 {d['session_id']} 的沉淀", mode=sessions.get_mode(conn, sid),
-    )
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal(mixed_history=True):
+            return refusal
+        project = scope.project
+        d = digest_mod.latest(conn, project=project, exclude_session=sid, for_recall=True, categories=scope.categories)
+        if not d:
+            return "同项目还没有上一次会话的沉淀（会话结束时用 ownmem session-end 生成）。"
+        log_mcp_query(conn, (), sid=sid, agent=_agent(), mode=scope.mode, tool="last_progress", digest_id=d["id"])
     return (
         f"上一次会话（{d['session_id']}，{d['created_at'][:16]}，"
         f"项目={d['project'] or '全局'}，agent={d['agent']}）留下的沉淀：\n\n{d['text']}"
@@ -248,148 +292,222 @@ def _t_last_progress() -> str:
 
 
 def _t_get_memory(memory_id: str = "") -> str:
-    conn = _conn()
-    store = MemoryStore(conn)
-    mem = store.get(memory_id)
-    if not mem or mem.get("status") != "active":
-        return f"未找到 id={memory_id} 的活跃记忆。"
-    label = {"conclusion": "结论", "process": "过程", "pitfall": "踩坑"}
-    lines = [
-        f"[{mem['id']}] 创建于 {mem['created_at'][:16]}｜"
-        f"{label.get(mem.get('kind') or 'conclusion')}账｜重要度={mem['importance']}｜"
-        f"来源={mem['agent']}｜命中={mem['hits']} 次"
-    ]
-    if mem.get("project"):
-        lines.append(f"项目={mem['project']}")
-    if int(mem.get("recurred") or 0):
-        agents = mem.get("recurred_agents") or []
-        lines.append(f"⚠️ 已复发 {mem['recurred']} 次，栽过：{'/'.join(agents) if isinstance(agents, list) else agents}")
-    if mem.get("superseded_by"):
-        lines.append(f"⛔ 已被 {mem['superseded_by']} 取代（作废，仅供参考历史）")
-    lines.append("")
-    lines.append(mem["content"])
-    ch = store.chain(memory_id)
-    if ch["older"] or ch["newer"]:
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal():
+            return refusal
+        store = MemoryStore(conn)
+        mem = store.get(memory_id)
+        if not mem or mem.get("status") != "active" or not scope.allows_memory(mem):
+            return f"未找到 id={memory_id} 的可读记忆。"
+        ch = store.chain(memory_id)
+        older, newer = ([m for m in ch[k] if m["status"] == "active" and scope.allows_memory(m)]
+                        for k in ("older", "newer"))
+        lines = [
+            f"[{mem['id']}] 创建于 {mem['created_at'][:16]}｜"
+            f"{KIND_LABELS.get(mem.get('kind') or 'conclusion', '结论')}账｜重要度={mem['importance']}｜"
+            f"来源={mem['agent']}｜命中={mem['hits']} 次"
+        ]
+        if mem.get("project"):
+            lines.append(f"项目={mem['project']}")
+        lines.append(f"分类={categories.LABELS[mem['category']]}")
+        if mem.get("effective_on"):
+            lines.append(f"生效日期={mem['effective_on']}")
+        evidence = [item for mid in mem["evidence_ids"] if (item := store.get(mid))
+                    and item["status"] == "active" and scope.allows_memory(item)]
+        if evidence:
+            lines.append("来源记忆=" + ", ".join(item["id"] for item in evidence))
+        if int(mem.get("recurred") or 0):
+            agents = mem.get("recurred_agents") or []
+            lines.append(f"⚠️ 已复发 {mem['recurred']} 次，栽过：{'/'.join(agents) if isinstance(agents, list) else agents}")
+        if mem.get("superseded_by") and (not scope.categories or newer):
+            lines.append("⛔ 已被取代（作废，仅供参考历史）")
         lines.append("")
-        lines.append("取代链：")
-        for m in reversed(ch["older"]):
-            lines.append(f"  ↑推翻 [{m['id']}] {m['content'][:60]}")
-        for m in ch["newer"]:
-            lines.append(f"  ↓被取代 [{m['id']}] {m['content'][:60]}")
-    return "\n".join(lines)
+        lines.append(mem["content"])
+        if older or newer:
+            lines.append("")
+            lines.append("取代链：")
+            for m in reversed(older):
+                lines.append(f"  ↑推翻 [{m['id']}] {m['content'][:60]}")
+            for m in newer:
+                lines.append(f"  ↓被取代 [{m['id']}] {m['content'][:60]}")
+        with db.transaction(conn):
+            for m in (*older, *newer):
+                m["content"] = m["content"][:60]
+            log_mcp_query(conn, (mem, *older, *newer), sid=sid, agent=_agent(), mode=scope.mode, tool="get_memory")
+        return "\n".join(lines)
 
 
 def _t_delete_memory(memory_id: str = "") -> str:
-    conn = _conn()
-    ok, msg = MemoryStore(conn).delete(memory_id)
-    if ok:
-        audit.log(conn, "delete", agent=_agent(), session_id=_session_id(conn), memory_id=memory_id)
-    return msg
+    return _change_memory_status(memory_id, restore=False)
 
 
 def _t_restore_memory(memory_id: str = "") -> str:
-    conn = _conn()
-    ok, msg = MemoryStore(conn).restore(memory_id)
-    if ok:
-        audit.log(conn, "restore", agent=_agent(), session_id=_session_id(conn), memory_id=memory_id)
-    return msg
+    return _change_memory_status(memory_id, restore=True)
 
 
-def _t_wipe_source(agent: str = "", source: str = "") -> str:
-    conn = _conn()
-    n, msg = MemoryStore(conn).wipe(agent=agent, source=source)
-    # 待定区也是一处落盘，抹除时一并清掉（待定条目只带 agent，故仅按 agent 时匹配）
-    n_staged = policy.discard_staged_by_agent(conn, agent)
-    audit.log(conn, "wipe", agent=_agent(), session_id=_session_id(conn),
-              detail=f"agent={agent} source={source} 共 {n} 条，另清待定区 {n_staged} 条")
-    if n_staged:
-        return msg + f"\n待定区一并清空 {n_staged} 条。"
-    return msg
+def _change_memory_status(memory_id: str, *, restore: bool) -> str:
+    with _db() as conn:
+        sid = _session_id(conn)
+        with db.transaction(conn):
+            scope = ReadScope.for_session(conn, sid)
+            if refusal := scope.refusal():
+                return refusal
+            if not sessions.MODES[scope.mode]["write"]:
+                return f"当前 {scope.mode} 模式不可修改长期记忆。"
+            store = MemoryStore(conn)
+            mem = store.get(memory_id)
+            if not mem or mem["status"] != ("trashed" if restore else "active") or not scope.allows_memory(mem):
+                return f"未找到当前会话可操作的记忆 id={memory_id}。"
+            event = "restore" if restore else "delete"
+            ok, msg = (store.restore if restore else store.delete)(memory_id)
+            if ok:
+                audit.log(conn, event, agent=_agent(), session_id=sid, memory_id=memory_id, mode=scope.mode)
+            return msg
 
 
 def _t_memory_stats() -> str:
-    s = MemoryStore(_conn()).stats()
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal():
+            return refusal
+        if scope.categories:
+            store = MemoryStore(conn)
+            visible = [item for item in store.all_active() if scope.allows_memory(item)]
+            return f"当前会话可读记忆 {len(visible)} 条。分类：" + "、".join(categories.LABELS[key] for key in scope.categories)
+        s = MemoryStore(conn).stats()
     return (
         f"记忆总数：{s['active']}/{s['capacity']}（回收站 {s['trashed']} 条）\n"
         f"重要度分布：{s['by_importance']}\n"
         f"来源分布：{s['by_agent']}\n"
-        f"数据目录：{s['home']}\n"
         f"Web 审计台：ownmem ui → http://127.0.0.1:8787/"
     )
 
 
 def _t_session_view(view: str = "") -> str:
     """查询/切换会话视角。视角管「读的时候看到什么」，与 mode 正交。"""
-    conn = _conn()
-    sid = _session_id(conn)
-    if not (view or "").strip():
+    with _db() as conn:
+        sid = _session_id(conn)
+        if not (view or "").strip():
+            cur = sessions.get_view(conn, sid)
+            mode = sessions.get_mode(conn, sid)
+            extra = f"（注意：当前模式 {mode} 整体断读，视角暂不生效）" if mode in ("blank", "ghost") else ""
+            return f"当前视角：{cur}（{sessions.VIEWS[cur]['desc']}）{extra}"
+        raw = view.strip().lower().replace("_", "-")
+        if raw not in sessions.VIEWS and raw not in sessions.VIEW_ALIASES:
+            return f"⛔ 未知视角 '{view}'。可选：{' / '.join(sessions.VIEWS)}。"
+        # 棘轮：与 session_mode 的「只能调紧」对称。盲审/只看结论是用户刻意
+        # 设的过滤，模型把视角切回全量等于亲手拆掉用户的安排
         cur = sessions.get_view(conn, sid)
-        mode = sessions.get_mode(conn, sid)
-        extra = f"（注意：当前模式 {mode} 整体断读，视角暂不生效）" if mode in ("blank", "ghost") else ""
-        return f"当前视角：{cur}（{sessions.VIEWS[cur]['desc']}）{extra}"
-    new_view = sessions.set_view(conn, sid, view, agent=_agent())
-    return f"已切换视角为 {new_view}（{sessions.VIEWS[new_view]['desc']}）。"
+        target = sessions.normalize_view(raw)
+        if _VIEW_LEVEL.get(target, 0) < _VIEW_LEVEL.get(cur, 0):
+            return (
+                f"⛔ 模型不能把视角从 {cur} 放宽为 {target}——那会重新暴露用户刻意隐藏的内容。"
+                f"放宽视角需要用户自己在 CLI（ownmem view）或审计台操作。"
+            )
+        new_view = sessions.set_view(conn, sid, target, agent=_agent())
+        return f"已切换视角为 {new_view}（{sessions.VIEWS[new_view]['desc']}）。"
 
 
 def _t_answer_first(action: str = "status", content: str = "") -> str:
     """先答后对两阶段：independent（屏蔽旧记忆独立作答）→ compare（对照）。"""
-    conn = _conn()
-    sid = _session_id(conn)
     action = (action or "status").strip().lower()
-    phase = sessions.af_phase(conn, sid)
+    with _db() as conn:
+        sid = _session_id(conn)
+        phase = sessions.af_phase(conn, sid)
 
-    if action == "status":
-        if not phase:
-            return "未开启先答后对。流程：begin（盲答）→ submit（存独立方案）→ reveal（对照）。"
-        ans = sessions.af_answer_id(conn, sid)
-        return (
-            f"阶段：{phase}{'｜独立方案=' + ans if ans else '｜尚未 submit 独立方案'}"
-        )
-    if action == "begin":
-        sessions.af_set_phase(conn, sid, "independent", agent=_agent())
-        return (
-            "第 1 阶段（独立作答）已开始：旧记忆与历史进度已屏蔽（常驻红线除外）。"
-            "请仅凭当前任务独立给出方案，完成后用 answer_first(action=\"submit\", content=方案全文) 存档。"
-        )
-    if action == "submit":
-        if not (content or "").strip():
-            return "请传入 content（独立方案全文）。"
-        res = policy.guarded_write(
-            conn, content, session_id=sid, agent=_agent(),
-            kind="process", tags="answer-first", source="answer-first", channel="explicit",
-        )
-        if not res.get("ok"):
-            return f"⛔ {res['message']}\n请如实告知用户方案没有被存档。"
-        sessions.af_set_answer(conn, sid, res["id"])
-        return f"独立方案已存档（{res['id']}）。用户确认后 answer_first(action=\"reveal\") 进入对照。"
-    if action == "reveal":
-        if phase != "independent":
-            return "当前不在独立作答期（先 begin）。"
-        if not sessions.af_answer_id(conn, sid):
-            return "还没有 submit 独立方案，对照无从谈起。"
-        sessions.af_set_phase(conn, sid, "compare", agent=_agent())
-        return (
-            "第 2 阶段（对照）已开始：下一轮起将注入你的独立方案原文 + 相关旧记忆 + 对照指令。"
-            "请逐点对照并列出分歧点，分歧点单独列出供用户裁决。"
-        )
-    if action == "cancel":
-        sessions.af_clear(conn, sid)
-        return "先答后对状态已清。"
-    return f"未知 action：{action}（begin/submit/reveal/status/cancel）"
+        if action == "status":
+            if not phase:
+                return "未开启先答后对。流程：begin（盲答）→ submit（存独立方案）→ reveal（对照）。"
+            ans = sessions.af_answer_id(conn, sid)
+            return (
+                f"阶段：{phase}{'｜独立方案=' + ans if ans else '｜尚未 submit 独立方案'}"
+            )
+        if action == "begin":
+            if phase:
+                return f"已处于 {phase} 阶段；如需重新开始，请先由用户结束当前流程。"
+            sessions.af_set_phase(conn, sid, "independent", agent=_agent())
+            return (
+                "第 1 阶段（独立作答）已开始：旧记忆与历史进度已屏蔽（常驻红线除外）。"
+                "请仅凭当前任务独立给出方案，完成后用 answer_first(action=\"submit\", content=方案全文) 存档。"
+            )
+        if action == "submit":
+            if phase != "independent":
+                return "当前不在独立作答期（先 begin）。"
+            if not (content or "").strip():
+                return "请传入 content（独立方案全文）。"
+            with db.transaction(conn):
+                scope = ReadScope.for_session(conn, sid)
+                if scope.phase != "independent":
+                    return "当前不在独立作答期（先 begin）。"
+                res = policy.guarded_write(
+                    conn, content, session_id=sid, agent=_agent(), project=scope.project,
+                    kind="process", tags="answer-first", source="answer-first", channel="explicit",
+                    dedup_visible=scope.allows_memory,
+                )
+                if not res.get("ok"):
+                    return f"⛔ {res['message']}\n请如实告知用户方案没有被存档。"
+                sessions.af_set_answer(conn, sid, res["id"])
+            return f"独立方案已存档（{res['id']}）。对照需由用户开启。"
+        if action in ("reveal", "cancel"):
+            return f"只能由用户执行：ownmem answer-first {action} --session {sid}"
+        return f"未知 action：{action}（begin/submit/reveal/status/cancel）"
 
 
 def _t_divergence_report(query: str = "", limit: int = 20) -> str:
     """分歧报告：不同 agent 对同一件事的不同说法，配对并排展示。"""
-    conn = _conn()
-    sid = _session_id(conn)
     if not (query or "").strip():
         return "请传入 query（要查分歧的话题）。"
-    if not sessions.can_read(conn, sid):
-        return f"（当前 {sessions.get_mode(conn, sid)} 模式：不读取历史记忆）"
-    rep = divergence.report(
-        conn, query, limit=int(limit), project=sessions.get_project(conn, sid),
-    )
-    return divergence.render(rep)
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal(conclusions=True):
+            return refusal
+        rep = divergence.report(
+            conn, query, limit=int(limit), project=scope.project, visible=scope.allows_memory,
+        )
+        with db.transaction(conn):
+            log_mcp_query(conn, (p[k] for p in rep["pairs"] for k in ("a", "b")),
+                          sid=sid, agent=_agent(), mode=scope.mode, tool="divergence_report")
+        return divergence.render(rep)
+
+
+def _t_duplicates_report(low: float = 0.6, limit: int = 20,
+                         unlinked_only: bool = False) -> str:
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal(mixed_history=True):
+            return refusal
+        rep = dedup.scan(conn, low=float(low), project=scope.project, visible=scope.allows_memory,
+                         include_unlinked_only=bool(unlinked_only))
+        shown = rep["pairs"][: max(1, int(limit))]
+        with db.transaction(conn):
+            log_mcp_query(conn, (p[k] for p in shown for k in ("older", "newer")),
+                          sid=sid, agent=_agent(), mode=scope.mode, tool="duplicates_report")
+        if not shown:
+            return (f"存量重复体检：{rep['scanned']} 条活跃记忆、"
+                    f"{rep['candidate_pairs']} 个配对里，没有相似度 ≥{rep['low']:.2f} 的可疑对。")
+    lines = [
+        f"疑似重复 {len(rep['pairs'])} 组（未挂取代链 {rep['unlinked']} 组），"
+        f"显示前 {len(shown)} 组。只报告、不自动改，判断权留给用户："
+    ]
+    for idx, p in enumerate(shown, 1):
+        tag = "已挂取代链" if p["linked"] else "★ 无关联·真冗余"
+        lines.append("")
+        lines.append(f"{idx}. 相似度 {p['sim']:.0%} ｜ {tag}")
+        for m in (p["older"], p["newer"]):
+            lines.append(
+                f"   [{'旧' if m['id'] == p['older']['id'] else '新'}] {m['id']} "
+                f"({(m.get('created_at') or '')[:10]}) {m['content'][:160]}"
+                f"{'…' if len(m['content']) > 160 else ''}"
+            )
+        lines.append(f"   → {p['advice']}")
+    lines.append("")
+    lines.append("裁决入口：ownmem link <旧id> <新id> 挂链，或 ownmem edit <id> 就地改写。")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +529,7 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "search_memory",
-        "检索记忆仓库（BM25）。可传 source/agent/kind/project 过滤，返回带 id 的条目；需要全文用 get_memory。",
+        "检索记忆仓库（BM25）。可传 source/agent/kind/project 过滤，返回带 id 的条目；需要全文用 get_memory。结果会按当前会话视角过滤（只看结论时不含过程账，盲审时只有踩坑账），与自动召回的口径一致。",
         {
             "type": "object",
             "properties": {
@@ -423,6 +541,8 @@ TOOLS: list[Tool] = [
                          "enum": ["conclusion", "process", "pitfall"],
                          "description": "只搜某本账：结论/过程/踩坑"},
                 "project": {"type": "string", "description": "项目名，默认取当前会话归属"},
+                "category": {"type": "string", "enum": list(categories.LABELS),
+                             "description": "按分类检索，受当前会话分类范围限制"},
             },
             "required": ["query"],
         },
@@ -430,20 +550,24 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "add_memory",
-        "存入一条长期记忆。incognito/ghost 模式下会被闸门拦截并进入待定区（由用户决定是否保留），返回值会明确说明是否真的保存成功。importance: always/critical/high/normal/low。kind: conclusion=结论账（定下来的事实/决定）/ process=过程账（当时怎么想的）/ pitfall=踩坑账（哪条路走不通；同一个坑再次被写入不会新增条目，只累加复发次数）。channel=auto 表示这条来自自动提炼，会先过质量闸门：寒暄/提问被丢弃，存疑的进待定区而不是长期记忆。supersedes 用于推翻旧结论（旧条作废但保留可查，不要用新条目去和旧条目并存）。",
+        "存入一条长期记忆。incognito 模式会转待定区，由用户决定是否保留；ghost 模式直接拦截，不留内容。importance: critical/high/normal/low（常驻红线 always 只能由用户在 CLI 或审计台提升）。kind: conclusion=结论账 / process=过程账 / pitfall=踩坑账。channel=auto 用于自动提炼，存疑的条目进待定区。supersedes 用于取代一条当前可读的旧记忆（旧条保留可查）。根据结果如实告知用户是否保存成功。",
         {
             "type": "object",
             "properties": {
                 "content": {"type": "string", "description": "要长期记住的内容"},
-                "importance": {"type": "string", "enum": ["always", "critical", "high", "normal", "low"]},
+                "importance": {"type": "string", "enum": ["critical", "high", "normal", "low"]},
                 "tags": {"type": "string", "description": "逗号分隔的标签"},
                 "channel": {"type": "string", "enum": ["explicit", "auto"],
                             "description": "explicit（默认，用户或你明确指定要记）；auto 用于自动提炼，走质量闸门"},
                 "kind": {"type": "string", "enum": ["conclusion", "process", "pitfall"],
                          "description": "三本账：结论 / 过程 / 踩坑，默认结论"},
                 "project": {"type": "string", "description": "归属项目，默认继承会话"},
+                "category": {"type": "string", "enum": ["auto", *categories.LABELS],
+                             "description": "auto 或省略由 OwnMem 本地分类。进度与交接 progress、决策 decision、规则 rule、工作方法 workflow、参考资料 reference、偏好 preference、个人资料 profile、未分类 uncategorized"},
                 "supersedes": {"type": "string",
                                "description": "这条新结论推翻了哪条旧记忆的 id（旧条自动作废但保留，可追溯）"},
+                "evidence": {"type": "string", "description": "可读的来源记忆 ID，逗号分隔"},
+                "effective_on": {"type": "string", "description": "生效日期 YYYY-MM-DD"},
             },
             "required": ["content"],
         },
@@ -462,7 +586,7 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "session_view",
-        "查询或切换当前会话的**视角**（与 mode 正交：mode 管能不能读，view 管读的时候看到什么）。view: normal（全量）/ result-only（只看结论与踩坑，隐藏过程）/ blind-review（盲审：隐藏其他 AI 的结论与思路，踩坑照常，用于挑毛病或发散）/ cross-check（全量+对抗提示：旧结论可能是错的，逐条验证）。用户说「你来看看上一个 AI 做得对不对」时切 blind-review；说「帮我交叉验证一下这些结论」时切 cross-check。",
+        "查询或切换当前会话的**视角**（与 mode 正交：mode 管能不能读，view 管读的时候看到什么）。view: normal（全量）/ result-only（只看结论与踩坑，隐藏过程）/ blind-review（盲审：隐藏其他 AI 的结论与思路，踩坑照常，用于挑毛病或发散）/ cross-check（全量+对抗提示：旧结论可能是错的，逐条验证）。用户说「你来看看上一个 AI 做得对不对」时切 blind-review；说「帮我交叉验证一下这些结论」时切 cross-check。注意：只能调向更收敛的视角（放宽会被拒绝，需用户在 CLI 或审计台操作），且 search_memory 等检索工具的结果同样按当前视角过滤。",
         {
             "type": "object",
             "properties": {
@@ -474,7 +598,7 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "answer_first",
-        "先答后对（两阶段，压上下文锚定最有效的一招）：begin 让旧记忆全部屏蔽、你独立作答；submit 把你的独立方案存档；reveal 恢复注入并给出你的方案原文+旧记忆，让你逐点对照列分歧。用户要求「先别看以前的记录自己答，然后再对照」时用它。",
+        "先答后对：begin 屏蔽旧记忆，submit 存档独立方案，status 查看状态。只有用户可在 CLI 开启对照（reveal）或结束（cancel）。",
         {
             "type": "object",
             "properties": {
@@ -498,31 +622,39 @@ TOOLS: list[Tool] = [
         _t_divergence_report,
     ),
     Tool(
+        "duplicates_report",
+        "存量重复体检：扫全库找出「长得差不多」的记忆并并排列出（含是否已挂取代链、裁决建议）。只报告、不自动改。用户说「记忆里有重复的」「感觉有些条目差不多」「清理一下重复记忆」时先调用它，把清单交给用户判断，不要自己删或合并。",
+        {
+            "type": "object",
+            "properties": {
+                "low": {"type": "number", "description": "相似度下限，默认 0.6（与写入判重阈值一致）"},
+                "limit": {"type": "integer", "description": "最多显示几组，默认 20"},
+                "unlinked_only": {"type": "boolean",
+                                  "description": "只显示未挂取代链的真冗余，默认 false"},
+            },
+        },
+        _t_duplicates_report,
+    ),
+    Tool(
         "list_staged",
         "查看待定区（隐身模式下被拦下、等待用户确认的内容）。",
         {"type": "object", "properties": {}},
         _t_list_staged,
     ),
     Tool(
-        "promote",
-        "把待定区里被用户选中的条目真正写入长期记忆（白名单式）。传 sids，如 p_001,p_002。",
-        {"type": "object", "properties": {"sids": {"type": "string"}}, "required": ["sids"]},
-        _t_promote,
-    ),
-    Tool(
         "discard",
-        "丢弃待定区条目（用户明确说不要时用）。传 sids，如 p_001。丢弃不留痕。",
+        "丢弃待定区条目（用户明确说不要时用）。传 sids，如 p_001。审计记录动作，不记内容。",
         {"type": "object", "properties": {"sids": {"type": "string"}}, "required": ["sids"]},
         _t_discard,
     ),
     Tool(
         "audit_log",
-        "查看审计日志：谁在什么时候读了/写了/被拦下了哪些记忆。用户问「你记了什么」「删掉了吗」时用它给出真实流水，不要编造。",
+        "查看当前会话的审计事件元数据（不含记忆 ID 和内容摘录）。需要原文或跨会话查询时请用户在审计台查看。",
         {
             "type": "object",
             "properties": {
                 "limit": {"type": "integer"},
-                "session_id": {"type": "string", "description": "可选，指定会话"},
+                "session_id": {"type": "string", "description": "可选，仅接受当前会话 ID"},
             },
         },
         _t_audit_log,
@@ -556,12 +688,6 @@ TOOLS: list[Tool] = [
         "从回收站恢复一条记忆。",
         {"type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"]},
         _t_restore_memory,
-    ),
-    Tool(
-        "wipe_source",
-        "抹除某个 agent 或来源的全部记忆（一次性清干净，进回收站可恢复）。agent/source 至少传一个。",
-        {"type": "object", "properties": {"agent": {"type": "string"}, "source": {"type": "string"}}},
-        _t_wipe_source,
     ),
     Tool(
         "memory_stats",

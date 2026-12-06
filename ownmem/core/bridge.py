@@ -1,30 +1,10 @@
 # -*- coding: utf-8 -*-
-"""会话桥接：让 hook 的召回与 MCP / CLI 的读写落在同一个会话下。
-
-## 为什么需要它
-
-一次对话里通常有两个进程在动记忆：harness 的 hook 子进程负责召回，
-MCP server 负责读写。它们必须认成「同一个会话」，否则会话回执会裂成两半——
-召回记在 A、写入记在 B，用户拿到的「本次未留下任何记忆」就不可信了。
-
-桥接值统一存 JSON ``{"sid": ..., "ts": ...}``：ts 用来判断新鲜度，
-消费方据此拒绝上一段对话的残留。
-
-## 历史包袱
-
-0.3.0 之前，hook 写 JSON 而 CLI 写纯 sid 字符串，同一个 key 混着两种格式；
-CLI 按纯字符串读，就把整个 JSON 当成会话 id 用了，副作用是：
-  1. 审计台会话页出现一串 JSON 当会话名
-  2. 该会话按 default_mode 新建，**而不是用户当前会话的模式**
-     ——隐身状态下这条路径能绕过闸门直接写进长期记忆
-
-所以格式必须只有一种，且读写都走这里。read() 对旧格式仍有兼容，
-避免用户升级后旧值立刻变成畸形会话。
-"""
+"""Bind hooks and MCP to a specific client instance; retain the manual CLI session cursor."""
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime
 
@@ -34,29 +14,51 @@ from . import audit, db
 DEFAULT_TTL_SECONDS = 12 * 3600
 
 
-def key(agent: str) -> str:
+class SessionBindingError(ValueError):
+    """No verified identity is available for the current chat."""
+
+
+def client_id(agent: str) -> str:
+    from .proc import chat_host
+
+    return os.environ.get("OWNMEM_CLIENT_ID", "").strip() or chat_host(agent)
+
+
+def require_client_session(conn: sqlite3.Connection, agent: str, client: str) -> str:
+    sid = read(conn, agent, client=client) if client else ""
+    if sid and conn.execute("SELECT 1 FROM sessions WHERE id=? AND ended_at=''", (sid,)).fetchone():
+        return sid
+    raise SessionBindingError("无法确认当前聊天的会话 ID，已暂停记忆读写。请检查 hook 配置、重开客户端或显式指定会话 ID。")
+
+
+def key(agent: str, client: str = "") -> str:
     """桥接设置的键名。"""
-    return f"active_session:{agent or 'unknown'}"
+    return f"active_session:{agent or 'unknown'}" + (f":client:{client}" if client else "")
 
 
-def write(conn: sqlite3.Connection, agent: str, session_id: str) -> None:
+def write(conn: sqlite3.Connection, agent: str, session_id: str, *, client: str = "") -> bool:
     """记下「该 agent 当前活跃的是哪个会话」，供另一侧的进程对齐。"""
     sid = (session_id or "").strip()
     if not sid:
-        return
-    db.set_setting(
-        conn, key(agent),
-        json.dumps({"sid": sid, "ts": audit.now()}, ensure_ascii=False),
-    )
+        return False
+    with db.transaction(conn):
+        setting = key(agent, client)
+        previous = db.get_setting(conn, setting)
+        if client and previous and read(conn, agent, ttl=0, client=client) != sid:
+            # One host process may multiplex chats. Keep the binding ambiguous until it restarts.
+            db.set_setting(conn, setting, '{}')
+            return False
+        db.set_setting(conn, setting, json.dumps({"sid": sid, "ts": audit.now()}))
+    return True
 
 
-def read(conn: sqlite3.Connection, agent: str, ttl: int = DEFAULT_TTL_SECONDS) -> str:
+def read(conn: sqlite3.Connection, agent: str, ttl: int = DEFAULT_TTL_SECONDS, *, client: str = "") -> str:
     """读出桥接会话；返回空串表示不可用（没有 / 已过期 / 格式坏掉）。
 
     返回空串时调用方应当新建一个会话，而不是拿一个不知所谓的字符串去用——
     拿错会话的代价比新建会话大得多，那会直接绕过当前会话的模式闸门。
     """
-    raw = (db.get_setting(conn, key(agent), "") or "").strip()
+    raw = (db.get_setting(conn, key(agent, client), "") or "").strip()
     if not raw:
         return ""
 
@@ -77,7 +79,10 @@ def read(conn: sqlite3.Connection, agent: str, ttl: int = DEFAULT_TTL_SECONDS) -
                 ts = datetime.fromisoformat(ts_raw)
             except ValueError:
                 return ""  # 时间戳坏了，宁可不用，也别拿一个不知年代的会话
-            if (datetime.now().astimezone() - ts).total_seconds() > ttl:
+            now = datetime.now().astimezone()
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=now.tzinfo)
+            if (now - ts).total_seconds() > ttl:
                 return ""
         return sid
 

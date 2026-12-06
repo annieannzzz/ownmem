@@ -22,7 +22,7 @@ Claude Code / OpenCode 这类 harness 提供了 hook，可以借道注入；
 
 ## 用法
 
-    set OWNMEM_UPSTREAM=https://token.sensenova.cn/v1
+    set OWNMEM_UPSTREAM=https://api.openai.com/v1
     set OWNMEM_AGENT=opencode
     python -m ownmem.gateway.proxy --port 8790
 
@@ -35,17 +35,16 @@ Claude Code / OpenCode 这类 harness 提供了 hook，可以借道注入；
   只开网关的 agent 记忆库不会增长，写入仍靠 MCP 工具或 CLI
 - 密钥只是被转发，不落盘、不写日志
 - 默认只监听 127.0.0.1，且校验 Host 头（挡 DNS 重绑定）
-- 会话规则：请求头 X-OwnMem-Session > 对话指纹（模型名+首条系统提示+首条
-  用户消息的哈希，同对话逐轮稳定、不同对话分开）> proxy:<agent> 兜底
+- 会话规则：显式会话 ID、Codex 原生线程头或 Responses conversation ID。
+  缺少会话 ID 时直接转发请求。
 - 本地状态端点 GET /ownmem/health（不转发上游），用于探测网关是否活着
 
-支持的协议格式：OpenAI /chat/completions（messages）与 /responses（instructions）两种线格式。
+支持的协议格式：OpenAI /chat/completions（messages）、/responses（instructions）与 Anthropic /messages（system + messages）。
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import http.client
 import json
 import os
@@ -63,6 +62,7 @@ _HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
 }
+_SESSION_HEADER = "X-OwnMem-Session"
 
 DEFAULT_PORT = 8790
 UPSTREAM_TIMEOUT = 600  # 流式响应可能很久
@@ -76,8 +76,33 @@ _RETRYABLE = (
     BrokenPipeError,
 )
 
-# 连接池：ThreadingHTTPServer 多线程，池必须按线程隔离，否则两个请求会串包
-_conn_local = threading.local()
+# 连接池：全局共享 + 锁保护。
+# 为什么不用 thread-local：ThreadingHTTPServer 每个请求开一个新线程，
+# 线程私有的池等于「每请求一条新连接」——TLS 握手一次没省，线程退出后
+# 连接还泄漏在池里。全局池按上游地址存空闲连接，跨请求真正复用。
+_pool_lock = threading.Lock()
+_pool: dict[tuple, list] = {}
+_POOL_MAX = 8  # 每个上游最多留 8 条空闲连接，多的直接关掉
+
+
+def _pool_get(key: tuple):
+    with _pool_lock:
+        conns = _pool.get(key)
+        if conns:
+            return conns.pop()
+    return None
+
+
+def _pool_put(key: tuple, conn) -> None:
+    with _pool_lock:
+        conns = _pool.setdefault(key, [])
+        if len(conns) < _POOL_MAX:
+            conns.append(conn)
+            return
+    try:  # 池满了：这条不留，关掉
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 # 运行时配置（由 main 写入）
 UPSTREAM = ""
@@ -129,65 +154,65 @@ def extract_query(payload: dict) -> str:
     return ""
 
 
-def conversation_key(payload: dict) -> str:
-    """对话指纹：把不同对话分开记账，不需要 harness 配合任何东西。
-
-    同一段对话逐轮重发时，「模型名 + 首条 system/developer + 首条 user」
-    三样保持不变；不同对话天然不同。返回 10 位哈希（不泄露内容），
-    取不到稳定前缀时返回空串。
-    """
-    parts = [str(payload.get("model") or "")]
-    msgs = payload.get("messages")
-    if isinstance(msgs, list):
-        sys_txt = ""
-        first_user = ""
-        for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role")
-            if role in ("system", "developer") and not sys_txt:
-                sys_txt = _content_text(m.get("content"))
-            elif role == "user":
-                first_user = _content_text(m.get("content"))
-                break
-        parts += [sys_txt, first_user]
-    else:
-        inst = payload.get("instructions")
-        parts.append(inst if isinstance(inst, str) else "")
-        first_user = ""
-        inp = payload.get("input")
-        if isinstance(inp, str):
-            first_user = inp
-        elif isinstance(inp, list):
-            for item in inp:
-                if isinstance(item, dict) and item.get("role") == "user":
-                    first_user = _content_text(item.get("content"))
-                    break
-        parts.append(first_user)
-    if not any(parts[1:]):
-        return ""
-    key = "\x00".join(p[:500] for p in parts)
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+def _append_content(content, context: str, *, before: bool = False):
+    """兼容 str 与多模态 list content（保留已有 blocks，保护上游 prompt cache）。"""
+    if isinstance(content, str):
+        return f"{context}\n\n{content}" if before else f"{content}\n\n{context}"
+    if isinstance(content, list):
+        block = {"type": "text", "text": context}
+        return ([block] + list(content)) if before else (list(content) + [block])
+    return context
 
 
-def inject_context(payload: dict, context: str) -> str:
+def inject_context(
+    payload: dict, context: str, *, is_anthropic: bool = False, inject_pos: str = "",
+) -> str:
     """把召回内容塞进请求体，返回注入方式（供日志与审计）。
 
     位置原则：记忆的权威性必须**低于** harness 自己的系统提示——
-    追加到开头连续 system/developer 段的最后一条上，绝不插到它们前面
-    （否则记忆会盖过 agent 的自身指令，等于把注入点变成了最高权限位）。
+    追加到开头连续 system/developer 段的最后一条上（兼容多模态 list blocks，
+    绝不插到它们前面），或者在 OWNMEM_PROXY_INJECT_POS=user 时附加到最新一条
+    user 消息前以保护上游 system prompt 的前缀缓存。
     """
+    pos = (inject_pos or os.environ.get("OWNMEM_PROXY_INJECT_POS", "system")).strip().lower()
+
+    # Anthropic /v1/messages 线格式（顶层 system + messages）
+    if is_anthropic:
+        if pos == "user" and isinstance(payload.get("messages"), list):
+            for m in reversed(payload["messages"]):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    m["content"] = _append_content(m.get("content"), context, before=True)
+                    return "prepend-to-user"
+        sys_val = payload.get("system")
+        if isinstance(sys_val, list):
+            # 追加新 block，不动原有带 cache_control 的 block，保住前缀缓存
+            payload["system"] = list(sys_val) + [{"type": "text", "text": context}]
+            return "append-block-to-anthropic-system"
+        if isinstance(sys_val, str) and sys_val.strip():
+            payload["system"] = f"{sys_val}\n\n{context}"
+            return "append-to-anthropic-system"
+        payload["system"] = context
+        return "set-anthropic-system"
+
     msgs = payload.get("messages")
     if isinstance(msgs, list):
+        if pos == "user":
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    m["content"] = _append_content(m.get("content"), context, before=True)
+                    return "prepend-to-user"
         last_head = -1
         for i, m in enumerate(msgs):
             if (isinstance(m, dict) and m.get("role") in ("system", "developer")
-                    and isinstance(m.get("content"), str)):
+                    and isinstance(m.get("content"), (str, list))):
                 last_head = i
             else:
                 break
         if last_head >= 0:
             m = msgs[last_head]
+            if isinstance(m["content"], list):
+                m["content"] = list(m["content"]) + [{"type": "text", "text": context}]
+                return f"append-block-to-{m['role']}"
             m["content"] = f"{m['content']}\n\n{context}"
             return f"append-to-{m['role']}"
         # 没有 system/developer：新插一条。个别只认 developer 的模型（o1 系）
@@ -241,16 +266,53 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except ValueError:
             return 0
 
+    def _read_body(self) -> bytes:
+        """读请求体：Content-Length 与 chunked 两种都支持。
+
+        原来只看 Content-Length，chunked 的请求体会被静默丢成空——
+        harness 发了什么上游根本收不到，错还难查。这里把 chunked 解码成
+        完整 body，转发时统一带 Content-Length（Transfer-Encoding 在
+        逐跳头名单里，不会透传给上游）。
+        """
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline(65536).strip()
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    while True:  #  trailers 读到空行为止
+                        trailer = self.rfile.readline(65536)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)  # chunk 末尾的 CRLF
+            return b"".join(chunks)
+        length = self._declared_length()
+        return self.rfile.read(length) if length else b""
+
     def _session_id(self, payload: dict) -> str:
-        sid = (self.headers.get("X-OwnMem-Session") or "").strip()
+        sid = (self.headers.get(_SESSION_HEADER) or os.environ.get("OWNMEM_SESSION", "")).strip()
         if sid:
             return sid
-        # 按对话指纹自动分账：同一对话逐轮归入同一会话，不同对话互不混淆，
-        # 且不依赖 harness 配合、不泄露内容。取不到指纹再退化为常驻会话。
-        fp = conversation_key(payload)
-        if fp:
-            return f"proxy:{AGENT}:{fp}"
-        return f"proxy:{AGENT}"
+        if AGENT == "codex":
+            sid = (self.headers.get("thread-id") or self.headers.get("session-id") or
+                   self.headers.get("session_id") or "").strip()
+            if sid:
+                return sid
+        if self.path.split("?")[0].endswith("/responses"):
+            conversation = payload.get("conversation")
+            if isinstance(conversation, dict):
+                conversation = conversation.get("id")
+            if isinstance(conversation, str) and conversation.strip():
+                return f"proxy:{AGENT}:conversation:{conversation.strip()}"
+        return ""
 
     def _target(self, path: str, query: str) -> tuple[str, str, int | None]:
         u = urllib.parse.urlparse(UPSTREAM)
@@ -265,74 +327,56 @@ class GatewayHandler(BaseHTTPRequestHandler):
             target = f"{target}?{query}"
         return u.scheme, target, u.port
 
-    def _pool_get(self, scheme: str, host: str, port: int):
-        """取本线程到上游的常连接（没有就返回 None）。
-
-        ThreadingHTTPServer 是多线程的，池必须按线程隔离——两个请求抢同一个
-        socket 会串包。取不到就新建，由调用方负责放回。
-        """
-        cache = getattr(_conn_local, "cache", None)
-        if cache is None:
-            return None
-        return cache.get((scheme, host, port))
-
-    def _pool_put(self, key, conn) -> None:
-        cache = getattr(_conn_local, "cache", None)
-        if cache is None:
-            cache = {}
-            _conn_local.cache = cache
-        cache[key] = conn
-
-    def _pool_drop(self, key) -> None:
-        cache = getattr(_conn_local, "cache", None)
-        if cache is not None:
-            cache.pop(key, None)
-
     def _forward(self, method: str, body: bytes | None):
-        """把请求转发到上游，返回 (connection, response)。
+        """把请求转发到上游，返回 (connection, response, 池键)。
 
-        默认复用本线程到上游的连接，省掉每次 TLS 握手——网关卡在所有 LLM
-        请求的必经之路上，握手开销会直接叠加到每条对话上。
+        默认复用全局池里到上游的空闲连接，省掉每次 TLS 握手——网关卡在
+        所有 LLM 请求的必经之路上，握手开销会直接叠加到每条对话上。
 
         复用有代价：上游随时可能关掉空闲连接。所以只在「用的是旧连接」时
-        换新连接重试一次——新建连接都失败的话说明上游真有问题，重复发一次
-        POST 可能造成重复计费，那种情况直接把错抛给客户端。
+        换新连接重试一次，且**只重试请求阶段的失败**：请求一旦发出去，
+        上游可能已经处理（并计费）了，这时重发 POST 可能造成重复计费——
+        响应阶段的错误一律直接抛给客户端，绝不重发。
         """
         scheme, target, port = self._target(self.path.split("?")[0], urllib.parse.urlparse(self.path).query)
         u = urllib.parse.urlparse(UPSTREAM)
         headers = {
             k: v for k, v in self.headers.items()
-            if k.lower() not in _HOP_HEADERS
+            if k.lower() not in _HOP_HEADERS and k.lower() != _SESSION_HEADER.lower()
         }
         if body is not None:
             headers["Content-Length"] = str(len(body))
         cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         key = (scheme, u.hostname, port)
 
-        conn = self._pool_get(*key)
+        conn = _pool_get(key)
         reused = conn is not None
         for attempt in (0, 1):
             if conn is None:
                 conn = cls(u.hostname, port, timeout=UPSTREAM_TIMEOUT)
-                self._pool_put(key, conn)
             try:
                 conn.request(method, target, body=body, headers=headers)
-                return conn, conn.getresponse()
             except _RETRYABLE as exc:
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
-                self._pool_drop(key)
                 conn = None
                 # 只有「旧连接断了」才重试；新建连接失败说明上游本身有问题
                 if not reused or attempt:
                     raise
                 sys.stderr.write(f"[gateway] 复用的上游连接已断开，换新连接重试一次：{exc!r}\n")
+                continue
+            # 请求已发出：从这里起不再重试（POST 可能已被上游计费）
+            return conn, conn.getresponse(), key
         raise RuntimeError("unreachable")
 
-    def _relay(self, resp) -> None:
-        """把上游响应原样回给 harness（含 SSE 流式）。"""
+    def _relay(self, resp) -> bool:
+        """把上游响应原样回给 harness（含 SSE 流式）。
+
+        返回是否完整中继：客户端中途断开时上游连接的状态已不可信，
+        调用方应把它关掉而不是放回池里。
+        """
         self.send_response(resp.status)
         for k, v in resp.getheaders():
             if k.lower() in _HOP_HEADERS or k.lower() == "content-length":
@@ -343,48 +387,73 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             while True:
-                chunk = resp.read(4096)
+                # read1：单次 recv 有多少立刻转发多少，绝不死等凑满 4096 字节
+                # 阻塞 SSE 打字机流式输出。
+                chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # 客户端提前断开，正常现象
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return False  # 客户端提前断开，正常现象
+        return True
+
+    def _bad_gateway(self, exc: Exception) -> None:
+        """上游故障时返回规范 502 JSON，而不是裸断连打 traceback。"""
+        body = json.dumps(
+            {"error": {"message": f"upstream error: {exc}", "type": "bad_gateway"}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     # -- 路由 -------------------------------------------------------------
     def _pass(self, method: str, body: bytes | None) -> None:
         """转发并回给客户端。
 
-        成功后**不关**上游连接，留在本线程的池里复用；只有中继出错时才丢弃，
-        因为那时这条连接的状态已经不可信了。
+        只有「完整中继且上游愿意保持连接」时才把上游连接放回全局池复用；
+        客户端断开或中继出错时直接关掉——那时这条连接的状态已经不可信了。
         """
-        conn, resp = self._forward(method, body)
         try:
-            self._relay(resp)
+            conn, resp, key = self._forward(method, body)
+        except (OSError, http.client.HTTPException) as exc:
+            sys.stderr.write(f"[gateway] 上游转发失败：{exc!r}\n")
+            self._bad_gateway(exc)
+            return
+        try:
+            ok = self._relay(resp)
         except Exception:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
-            self._pool_drop_by_conn(conn)
             raise
-
-    def _pool_drop_by_conn(self, conn) -> None:
-        cache = getattr(_conn_local, "cache", None)
-        if not cache:
-            return
-        for key, value in list(cache.items()):
-            if value is conn:
-                cache.pop(key, None)
-                break
+        if ok and not resp.will_close:
+            _pool_put(key, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def do_POST(self):  # noqa: N802
         if not self._guard():
             return
-        length = self._declared_length()
-        raw = self.rfile.read(length) if length else b""
+        raw = self._read_body()
         path = self.path.split("?")[0]
-        is_chat = path.endswith("/chat/completions") or path.endswith("/responses")
+        is_anthropic = path.endswith("/messages")
+        is_chat = (
+            path.endswith("/chat/completions")
+            or path.endswith("/responses")
+            or is_anthropic
+        )
 
         if not is_chat or not raw:
             self._pass("POST", raw)
@@ -395,39 +464,46 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._pass("POST", raw)
             return
+        if not isinstance(payload, dict):
+            # 合法 JSON 但不是对象（数组/字符串等）：没法注入，原样放行。
+            # 不挡这一下，下面 .get 会炸 AttributeError，整个请求 500——
+            # 网关的 fail-open 承诺就破了。
+            self._pass("POST", raw)
+            return
 
         # ---- 记忆注入（fail-open：记忆侧出任何问题都放行原始请求，
         #      网关卡在所有 LLM 请求的必经之路上，绝不能让它变成单点故障）----
         sid = self._session_id(payload)
         query = extract_query(payload)
-        note = "skip:no-query"
-        if query.strip():
+        note = "skip:missing-session-id" if not sid else "skip:no-query"
+        body = raw
+        if sid and query.strip():
             try:
                 conn = db.connect(OWNMEM_DB)
                 try:
-                    # 落会话账：让审计台「会话」页能看到网关会话、模式可粘住
-                    sessions.touch_session(conn, sid, agent=AGENT)
-                    result = recall_context(conn, query, session_id=sid, agent=AGENT)
-                    ctx = result.get("context") or ""
-                    if ctx:
-                        note = inject_context(payload, ctx)
-                        audit.log(
-                            conn, "proxy_inject", agent=AGENT, session_id=sid,
-                            detail=f"[模型网关] {note} · 命中 {result.get('hits')} 条 · 查询 {audit.detail(query, 40)}",
-                            mode=result.get("mode", ""),
-                        )
-                    else:
-                        note = f"skip:{result.get('reason') or 'no-hit'}"
+                    with db.transaction(conn):
+                        sessions.touch_session(conn, sid, agent=AGENT)
+                        result = recall_context(conn, query, session_id=sid, agent=AGENT, channel="gateway")
+                        ctx = result["context"]
+                        prepared = raw
+                        if ctx:
+                            note = inject_context(payload, ctx, is_anthropic=is_anthropic)
+                            prepared = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                            audit.log(
+                                conn, "proxy_inject", agent=AGENT, session_id=sid,
+                                detail=f"[模型网关] {note} · 命中 {result['hits']} 条 · 查询 {len(query)} 字",
+                                mode=result["mode"], turn_id=result["turn_id"],
+                            )
+                        else:
+                            note = f"skip:{result['reason'] or 'no-hit'}"
+                    body = prepared
                 finally:
                     conn.close()
             except Exception as exc:  # noqa: BLE001
+                body = raw
                 note = "error:fail-open"
                 sys.stderr.write(f"[gateway] 注入失败，已放行原始请求：{exc!r}\n")
 
-        try:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        except (TypeError, ValueError):
-            body = raw  # 序列化不了就原样转发，不注入也不报错
         self.log_message("POST %s → %s (query=%d字)", path, note, len(query or ""))
 
         self._pass("POST", body)
@@ -441,9 +517,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._pass("GET", None)
 
     def _pass_with_body(self, method: str) -> None:
-        length = self._declared_length()
-        raw = self.rfile.read(length) if length else None
-        self._pass(method, raw)
+        raw = self._read_body()
+        self._pass(method, raw or None)
 
     def do_PUT(self):  # noqa: N802
         if not self._guard():
@@ -477,10 +552,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "prefix": PREFIX, "db": OWNMEM_DB or str(db.db_path())}
         try:
             conn = db.connect(OWNMEM_DB)
-            info["memories_active"] = conn.execute(
-                "SELECT COUNT(*) c FROM memories WHERE status='active'"
-            ).fetchone()["c"]
-            conn.close()
+            try:
+                info["memories_active"] = conn.execute(
+                    "SELECT COUNT(*) c FROM memories WHERE status='active'"
+                ).fetchone()["c"]
+            finally:
+                conn.close()
         except Exception as exc:  # noqa: BLE001
             info["db"] = f"error: {exc}"
         body = json.dumps(info, ensure_ascii=False).encode("utf-8")
@@ -489,6 +566,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class GatewayServer(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 # ---------------------------------------------------------------------------
@@ -502,13 +589,13 @@ def serve(port: int = DEFAULT_PORT, upstream: str = "", *, agent: str = "",
     if not UPSTREAM:
         raise SystemExit(
             "缺少上游地址。请设置 OWNMEM_UPSTREAM 或用 --upstream 指定，\n"
-            "例如 --upstream https://token.sensenova.cn/v1"
+            "例如 --upstream https://api.openai.com/v1"
         )
     AGENT = (agent or os.environ.get("OWNMEM_AGENT", "") or "unknown").strip()
     PREFIX = prefix or ""
     OWNMEM_DB = db_path or ""
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), GatewayHandler)
+    httpd = GatewayServer(("127.0.0.1", port), GatewayHandler)
     hint = f"http://127.0.0.1:{port}{PREFIX}"
     print(f"OwnMem 模型网关已启动")
     print(f"  agent    : {AGENT}")
@@ -520,12 +607,14 @@ def serve(port: int = DEFAULT_PORT, upstream: str = "", *, agent: str = "",
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止")
+    finally:
+        httpd.server_close()
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="OwnMem 模型网关：在 LLM 请求层注入记忆")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--upstream", default="", help="真实模型 API base，如 https://token.sensenova.cn/v1")
+    ap.add_argument("--upstream", default="", help="真实模型 API base，如 https://api.openai.com/v1")
     ap.add_argument("--agent", default="", help="这个网关实例服务的 agent 名（写进审计归属）")
     ap.add_argument("--prefix", default="/v1", help="对外暴露的路径前缀，默认 /v1")
     ap.add_argument("--db", default="", help="OwnMem 数据库路径，默认用全局数据目录")

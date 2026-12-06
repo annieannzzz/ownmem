@@ -63,7 +63,7 @@ def main() -> int:
     cases_keep = [
         ("电脑维护红线：他就这一台电脑，系统相关一律不碰，pagefile.sys 不删不改不移",
          "规则"),
-        ("医用物理实验必须用滨医官方七段式，误差要平均绝对误差不要不确定度", "口径"),
+        ("实验报告必须用规定的七段式结构，误差用平均绝对误差不用不确定度", "口径"),
         ("上次把 cos x² 读成 cos²x 被判 0 分，教训是先确认上标落在谁的右上角", "教训"),
     ]
     for text, why in cases_keep:
@@ -146,6 +146,15 @@ def main() -> int:
     for f in FAIL:
         print(f"  失败：{f}")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

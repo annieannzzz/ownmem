@@ -14,6 +14,9 @@ venv/
 # 本机备份与预览产物
 .bak-*/
 .preview/
-# 只对这台机器有意义的运维文档（含本机绝对路径）
+# 只对这台机器有意义的运维文档与个人快捷脚本（含本机绝对路径或个人端点）
 docs/HANDOVER.md
 docs/REVIEW-*.md
+gateway_switch.py
+opencode-记忆开关.cmd
+ownmem-gateway.cmd

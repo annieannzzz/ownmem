@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 
 from .store import MemoryStore
 from .text import similarity
@@ -45,6 +46,7 @@ def report(
     kind: str = "conclusion",
     low: float = LOW_SIM,
     high: float = HIGH_SIM,
+    visible: Callable[[dict], bool] | None = None,
 ) -> dict:
     """在候选结论里找「不同 agent 的相似配对」。
 
@@ -53,12 +55,14 @@ def report(
     已被取代的旧结论自动排除——它已经有裁决了，不该再上桌。
     """
     store = MemoryStore(conn)
-    top = store.search(query, limit=limit, project=project, kind=kind, count_hits=False)
+    top = store.search(query, limit=limit, project=project, kind=kind, count_hits=False, visible=visible)
     items = [m for m, _ in top if not (m.get("superseded_by") or "")]
     pairs: list[dict] = []
     for i in range(len(items)):
         for j in range(i + 1, len(items)):
             a, b = items[i], items[j]
+            if a["category"] != b["category"]:
+                continue
             if (a.get("agent") or "").lower() == (b.get("agent") or "").lower():
                 continue
             s = similarity(a.get("content", ""), b.get("content", ""))

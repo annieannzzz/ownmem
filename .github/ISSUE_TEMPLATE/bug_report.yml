@@ -1,0 +1,79 @@
+name: Bug report
+description: Something does not behave as documented
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please use **synthetic examples only** — do not paste real memory contents, personal paths, account names or credentials.
+  - type: input
+    id: version
+    attributes:
+      label: OwnMem version
+      description: Output of `ownmem --version`
+      placeholder: "0.7.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: "3.12.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: How are you connecting OwnMem?
+      options:
+        - MCP stdio
+        - Hook (automatic recall)
+        - Model gateway
+        - CLI only
+        - Web audit console
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands you ran, what you expected, and what happened instead
+      placeholder: |
+        1. ownmem add "..."
+        2. ownmem duplicates
+        3. Expected ... but got ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output
+      description: Redact anything personal before pasting
+      render: shell
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `ownmem doctor` (optional)
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed real memory content and personal paths from this report
+          required: true
+        - label: I reproduced this on the latest main branch
+          required: false

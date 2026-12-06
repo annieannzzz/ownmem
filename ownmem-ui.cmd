@@ -8,8 +8,7 @@ chcp 65001 >nul
 set "PYTHONPATH=%~dp0"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
-set "OWNMEM_PY=C:\Users\34913\AppData\Local\Programs\Python\Python312\python.exe"
-if not exist "%OWNMEM_PY%" set "OWNMEM_PY=python"
+if not defined OWNMEM_PY set "OWNMEM_PY=python"
 
 echo ============================================
 echo   OwnMem Audit Console

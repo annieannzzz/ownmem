@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 
-SRC = r"C:\Users\34913\ownmem\scripts\ownmem-audit-console.vbs"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ownmem-audit-console.vbs")
 TMP = os.environ["TEMP"]
 TLOG = os.path.join(TMP, "ownmem_logtail_test.log")
 DST = os.path.join(TMP, "ownmem_logtail_check.vbs")

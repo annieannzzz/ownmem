@@ -54,7 +54,7 @@ def main() -> int:
     # 1. 正常模式写入 + 召回
     sessions.set_mode(conn, sid, "normal")
     store = MemoryStore(conn)
-    mem, msg = store.add("安宇在做 OwnMem，一个 agent 记忆控制层项目", agent="claude-code", session_id=sid)
+    mem, msg = store.add("用户在做 OwnMem，一个 agent 记忆控制层项目", agent="claude-code", session_id=sid)
     check("正常模式写入成功", mem is not None, msg)
 
     res = recall.recall_context(conn, "OwnMem 是什么项目", session_id=sid, agent="claude-code")
@@ -101,7 +101,7 @@ def main() -> int:
     check("回执含「未留下任何记忆」结论", "未向长期记忆写入任何内容" in text, text)
 
     # 6. 判重
-    dup, sim = store.find_duplicate("安宇在做一个叫 OwnMem 的 agent 记忆控制层项目")
+    dup, sim = store.find_duplicate("用户在做一个叫 OwnMem 的 agent 记忆控制层项目")
     check("换措辞的同义重述被判重", dup is not None and sim >= 0.6, f"sim={sim:.2f}")
 
     # 6b. 容量淘汰顺序（low 先走）
@@ -119,13 +119,13 @@ def main() -> int:
 
     # 7. CLI hook 协议（先补一条语料，容量测试把检索语料清空了）
     sessions.set_mode(conn, sid, "normal")
-    store.add("安宇在开发 OwnMem，一个 agent 记忆控制层项目", importance="high",
+    store.add("用户在开发 OwnMem，一个 agent 记忆控制层项目", importance="high",
               agent="claude-code", session_id=sid)
     hook_payload = json.dumps({"session_id": sid, "prompt": "OwnMem 这个项目怎么样了", "hook_event_name": "UserPromptSubmit"})
     proc = subprocess.run(
         [sys.executable, "-m", "ownmem.cli", "recall", "--hook", "claude"],
         input=hook_payload, capture_output=True, text=True, encoding="utf-8", cwd=str(ROOT),
-        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        env={**os.environ, "PYTHONPATH": str(ROOT), "OWNMEM_CLIENT_ID": "hook-e2e"},
     )
     ok = False
     detail = proc.stderr[-300:] if proc.returncode else ""
@@ -139,7 +139,7 @@ def main() -> int:
         except (json.JSONDecodeError, KeyError) as exc:
             detail = f"{exc} | {proc.stdout[:200]}"
     check("Claude Code hook 协议输出正确 JSON", ok, detail)
-    bridge_raw = db.get_setting(conn, "active_session:claude-code", "")
+    bridge_raw = db.get_setting(conn, "active_session:claude-code:client:hook-e2e", "")
     check("hook 落下会话桥接设置（供 MCP 对齐）", sid in bridge_raw, bridge_raw[:120])
 
     # 8. 白纸模式下的 hook 输出（不应注入）
@@ -195,7 +195,7 @@ def main() -> int:
 
     # 10. 中文两字查询可召回；容量淘汰留 evict 审计
     sessions.set_mode(conn, s_def, "normal")
-    store.add("用户住在东营区西城", agent="probe", session_id=s_def)
+    store.add("用户住在示例城的东城区", agent="probe", session_id=s_def)
     res_cn = recall.recall_context(conn, "住在哪个区", session_id=s_def, agent="probe")
     check("中文短查询可召回", res_cn["hits"] >= 1, json.dumps(res_cn, ensure_ascii=False)[:150])
     ev_ev = conn.execute("SELECT COUNT(*) c FROM audit_log WHERE event='evict'").fetchone()["c"]
@@ -221,9 +221,12 @@ def main() -> int:
 
     old_agent = os.environ.pop("OWNMEM_AGENT", None)
     old_sess = os.environ.pop("OWNMEM_SESSION", None)
+    old_client = os.environ.pop("OWNMEM_CLIENT_ID", None)
     os.environ["OWNMEM_AGENT"] = "claude-code"
+    os.environ["OWNMEM_CLIENT_ID"] = "mcp-e2e"
     s_bridge = sessions.new_session_id()
-    db.set_setting(conn, "active_session:claude-code",
+    sessions.touch_session(conn, s_bridge, agent="claude-code")
+    db.set_setting(conn, "active_session:claude-code:client:mcp-e2e",
                    json.dumps({"sid": s_bridge, "ts": audit.now()}))
     ms._PROC_SESSION = ""
     check("MCP 会话桥接到 hook 会话", ms._session_id(conn) == s_bridge,
@@ -239,6 +242,9 @@ def main() -> int:
         os.environ["OWNMEM_AGENT"] = old_agent
     if old_sess is not None:
         os.environ["OWNMEM_SESSION"] = old_sess
+    os.environ.pop("OWNMEM_CLIENT_ID", None)
+    if old_client is not None:
+        os.environ["OWNMEM_CLIENT_ID"] = old_client
 
     # 13. MCP stdio 在 GBK 管道下（无 PYTHONUTF8）不崩，协议输出恒为 ASCII
     gbk_env = {**os.environ, "OWNMEM_AGENT": "gbk-test"}
@@ -370,6 +376,15 @@ def main() -> int:
             print("  失败项：" + f)
     print(f"（测试数据目录 {TMP}，可安全删除）")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

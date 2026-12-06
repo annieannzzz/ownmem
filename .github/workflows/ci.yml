@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# windows-latest 上 run 默认走 pwsh，统一 bash 让循环语法不用写两份
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # 项目明显 Windows 优先（GBK 管道、cmd/vbs 启动器、CRLF 约定），
+        # 没有 Windows 矩阵等于最常用平台零覆盖
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile
+        run: python -m compileall -q ownmem
+
+      # 入口点与打包此前从未被 CI 验证过（只跑测试脚本不装包）
+      - name: Install & entry-point smoke
+        run: |
+          pip install .
+          ownmem --version
+
+      - name: Run test suite
+        env:
+          PYTHONUTF8: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          for f in tests/test_*.py scripts/test_gateway_proxy.py; do
+            echo "=== $f ==="
+            python "$f" || exit 1
+          done

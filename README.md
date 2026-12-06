@@ -2,6 +2,8 @@
 
 > **Own your memory.** 你的 agent 的记忆，归你看、归你管、归你抹去。
 
+[English README](README.en.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+
 OwnMem 是给 AI agent 用的**记忆控制层**。它把「你的 agent 记住了什么」从黑箱变成一本可查的账：
 
 | 痛点 | 现状 | OwnMem |
@@ -10,7 +12,15 @@ OwnMem 是给 AI agent 用的**记忆控制层**。它把「你的 agent 记住�
 | **agent 不查记忆** | 记忆工具靠模型自觉调用，大多数时候没人查 | 自动召回：挂在 hook 上，记忆主动进场 |
 | **看不见、删不掉** | agent 背着你存了什么，无从得知 | 审计日志 + 会话回执：每次读写都有账 |
 
-零依赖（纯标准库）、数据 100% 本地、支持任何能接 MCP 的 agent。
+零第三方运行时依赖，记忆库保存在本地。通过 MCP 读取或自动注入的内容会进入所连接模型的上下文。
+
+## 三步上手
+
+1. 在仓库目录运行 `python -m pip install .`。发布版本的 wheel 会附在 [GitHub Releases](https://github.com/annieannzzz/ownmem/releases)。
+2. 运行 `ownmem setup codex --hooks` 或 `ownmem setup claude --hooks`，按命令输出合并配置并重开客户端。只需 MCP 工具时，省略 `--hooks`。
+3. 发一轮消息，在 `ownmem ui` 的「审计流水 → 逐轮召回」确认会话、模式和进入模型上下文的条目。
+
+想先体验可以运行 `ownmem demo`。演示使用合成数据和独立临时库，在 `127.0.0.1:8788` 打开审计台。平时可用 `ownmem recall --preview --session <ID> --prompt "…" --json` 查看同一会话会召回什么，预览只读取数据。
 
 <p align="center">
   <img src="docs/screenshots/overview-light.png" alt="OwnMem 审计台 · 总览（浅色）" width="49%">
@@ -39,6 +49,23 @@ OwnMem 是给 AI agent 用的**记忆控制层**。它把「你的 agent 记住�
 
 v1 解决「记得住」，v2 解决「记得清、接得上、账不烂、看得对」。全部向后兼容——
 旧库自动升级，老记忆落成「结论账 + 全局」，召回行为一个字不变。
+
+### 用途分类（category）
+
+每条记忆可归入**个人资料、偏好、规则、决策、进度与交接、工作方法、参考资料**中的一类。比如「喜欢简短回复」是偏好，「生产部署必须双人审批」是规则，「这个项目选 SQLite」是决策。同一条仍有结论、过程或踩坑的账本字段，也可以归属于某个项目。
+
+- 管理现有记忆，在「记忆仓库 → 未分类 → 批量整理」里勾选条目后移动，或在单条的编辑页修改分类。升级时既有条目先进入「未分类」。
+- 限定一场聊天，在「会话 → 可用分类」选择允许的分类。自动召回、MCP 读取和写入走这份范围，项目、隐私模式与视角也继续生效。常驻规则随所属分类生效。限范围的历史进度只带仍可见的关联记忆。
+- Agent 可在 `add_memory` 写入时选类。省略分类或指定 `auto` 时，OwnMem 按正文和账本在本机判断。判断不清的条目留在「未分类」，或者在只开放一种分类的会话里沿用该分类。明确判断为会话范围之外的条目会被拦截。现有会话默认允许全部分类。
+- 换 Agent 前可以把「已完成什么、剩什么、从哪里接手」写进当前项目的「进度与交接」。换 Agent 后选同一个项目，按需要查 `progress` 或读取上次进度。
+
+```bash
+ownmem categories
+ownmem add "生产部署必须双人审批" --category rule --project release
+ownmem list --category uncategorized
+ownmem categorize rule <记忆ID>
+ownmem category-scope rule,decision,workflow --session <会话ID>
+```
 
 ### 三本账（kind）
 
@@ -221,6 +248,19 @@ ownmem doctor
 
 ---
 
+## 接入 Codex
+
+安装 OwnMem 后，在 Codex CLI 注册本地 stdio MCP：
+
+```bash
+codex mcp add ownmem --env OWNMEM_AGENT=codex -- ownmem-mcp
+codex mcp get ownmem
+```
+
+如果直接使用源码，可将 `ownmem-mcp` 改成 `python -m ownmem.mcp_server`，并在 `--` 前用 `--env PYTHONPATH=仓库绝对路径` 指定源码目录。重新打开 Codex 后，在新会话里用 `memory_stats` 检查连接。
+
+此方式按需调用工具，不安装自动召回 hook，也不改模型网关。OwnMem 数据库保存在本地，但调用工具读到的内容会进入当前模型上下文。没有 hook 桥接时，OwnMem 按 MCP 服务进程识别会话。
+
 ## 接入 Claude Code
 
 ### 1. MCP 工具（让 agent 能读写记忆）
@@ -341,10 +381,10 @@ MCP 部分（`opencode.json`）：
 
 ```bash
 # 1. 起网关（--upstream 填你原本的模型 API base）
-ownmem gateway --port 8790 --upstream https://token.sensenova.cn/v1 --agent my-agent
+ownmem gateway --port 8790 --upstream https://api.example.com/v1 --agent my-agent
 
 # 2. 改 harness 的 base_url
-#    https://token.sensenova.cn/v1   →   http://127.0.0.1:8790/v1
+#    https://api.example.com/v1   →   http://127.0.0.1:8790/v1
 #    其余（apiKey、model 名）原样不动
 ```
 
@@ -365,7 +405,7 @@ ownmem gateway --port 8790 --upstream https://token.sensenova.cn/v1 --agent my-a
 
 ```bash
 ownmem mode                              # 看当前模式
-ownmem mode incognito                    # 切隐身（本次会话不写入记忆）
+ownmem mode incognito --session <ID>     # 给指定聊天切隐身
 ownmem mode blank                        # 切白纸（不注入旧记忆）
 ownmem status                            # 状态一览
 ownmem recall --prompt "上次说的那个方案"  # 手动召回，看会注入什么
@@ -376,14 +416,17 @@ ownmem project ownmem                    # 本会话归属项目（记忆按项�
 ownmem digest                            # 看「上次干到哪了」的沉淀
 ownmem digest --list                     # 沉淀列表
 ownmem staged                            # 待定区（隐身时被拦下的内容）
-ownmem promote --ids p_001               # 挑选保留
-ownmem discard --ids p_002               # 丢弃
+ownmem promote --ids <待定条目ID>          # 挑选保留
+ownmem discard --ids <待定条目ID>          # 丢弃条目和关联审计摘录
 ownmem wipe --agent-filter x --hard --yes  # 彻底抹除某来源（物理删除+清审计摘录，不可恢复）
 ownmem ui                                # 打开 Web 审计台（127.0.0.1:8787）
 ownmem add "..."  --auto                 # 自动提炼模式：先过质量闸门，存疑的进待定区
 ownmem triage "这段要不要记"              # 干跑闸门，看会被怎么裁决（不写库）
 ownmem edit m_xxx "改写后的内容"          # 就地改写，不留平行副本
 ownmem supersede m_xxx "新的结论"         # 推翻一条旧结论（旧条作废但保留，可追溯）
+ownmem link <旧id> <新id>                 # 两条已存在的记忆挂取代链（不写新条、不删数据）
+ownmem duplicates                         # 存量重复体检：找出库里长得差不多的记忆（只报告）
+ownmem duplicates --topics                # 附加同主题聚集 / 同日扎堆 / 超长条目
 ownmem chain m_xxx                        # 看取代链：推翻了谁 / 又被谁推翻
 ownmem view blind-review                  # 切会话视角（normal/result-only/blind-review/cross-check）
 ownmem answer-first begin|submit|reveal   # 先答后对：盲答 → 存档 → 对照
@@ -393,6 +436,8 @@ ownmem budget                             # 看/调每轮注入预算（--recall
 ownmem doctor                             # 体检：注意力健康 + 治理健康
 ownmem unreached                          # 僵尸记忆体检：怎么问都召不回来的那些
 ```
+
+**追溯与召回词。** `ownmem supersede <旧ID> "新结论" --evidence <来源ID> --effective-on YYYY-MM-DD` 可以给新版本附上来源和生效日期。用 `ownmem chain <ID> --at YYYY-MM-DD` 查历史版本。编辑条目时可添加 `alias:双环境切换|blue green deploy` 标签支持项目自己的术语；候选依然按会话模式、项目和预算筛选。`python tests/test_recall_benchmark.py` 可以复跑合成检索基线。
 
 ## 写入侧闸门：为什么自动提炼不会堆成屎山
 
@@ -407,7 +452,7 @@ OwnMem 的做法是**入口配额**，不是事后清理。`ownmem add --auto`�
 | 裁决 | 什么样的内容 | 去处 |
 |---|---|---|
 | 丢弃 | 寒暄应答、提问、过短且无实体词 | 连待定区都不占，直接不留 |
-| 存疑 | 中间过程、时点安排、信息密度低 | 进待定区，**30 天不挑就自动过期** |
+| 存疑 | 中间过程、时点安排、信息密度低 | 进待定区；可用 `ownmem staged-prune --yes` 清理超过 30 天的条目 |
 | 沉淀 | 含结论/规则信号（红线、必须、教训、口径…） | 直接进长期记忆 |
 
 三条设计取舍：
@@ -420,13 +465,35 @@ OwnMem 的做法是**入口配额**，不是事后清理。`ownmem add --auto`�
 3. **默认仍然是 `explicit`。** 用户明确说「帮我记住这个」时不过闸门——
    人不该被自己的工具质疑。
 
-配套的两个体检入口：
+配套的三个体检入口：
 
 - `ownmem doctor` 会算出「库里的内容够塞满几轮召回预算」，并列出超 200 字
-  会被预览截断的条目——**最要命的半句往往在尾巴上**（隐私红线第 ③ 条就曾
-  在第 200 字处被切断）。
+  会被预览截断的条目——**最要命的半句往往在尾巴上**（一条 300 字的常驻规则，
+  最关键的那个例外条件恰好被切在第 200 字处）。
 - `ownmem unreached` 列僵尸记忆：写进去了却怎么用真实提问都召不回来的那些。
   这些才是真正被浪费的记忆——不是重复，是根本没被用过。
+- `ownmem duplicates` 列存量重复：写进去了、但和另一条长得差不多的那些。
+
+### 写入判重管不到的那一半：存量重复
+
+`add()` 的判重**只在写入那一瞬间**生效。批量导入、直接改库、旧版本留下的
+平行条目，以及「结论被推翻却忘了挂取代链」的情况，都不会被入口闸门追溯——
+判重再准，也管不了已经躺在库里的东西。所以体检是独立的一层：
+
+```bash
+ownmem duplicates                 # 列出相似度 ≥0.6 的可疑对 + 裁决建议
+ownmem duplicates --unlinked      # 只看没挂取代链的真冗余
+ownmem duplicates --topics        # 附加同主题聚集 / 同日扎堆 / 超长条目
+ownmem duplicates --json          # 交给脚本消费
+```
+
+报告会标出每条是否已挂取代链、哪条更新、以及该用什么命令裁决，但**绝不
+自动合并或删除**。两条像不像，算法能算；该留哪条，只有人能定。裁决用
+`ownmem link <旧id> <新id>` 挂链（旧条留在库里可考古，只是不再注入），
+或用 `ownmem edit <id>` 就地改写——两种都不丢数据。
+
+扫描会预计算每条的分词集合，203 条记忆两两配对约 0.2 秒，结果与写入判重
+用的 `similarity()` 逐位一致；慢到要等十秒的体检，人不会跑第二次。
 
 ### Windows 本机：一键启动审计台
 
@@ -480,10 +547,10 @@ python scripts/check_launcher_logtail.py       # 验证日志尾部读取（中�
 | `search_memory` | BM25 检索记忆仓库 |
 | `add_memory` | 写入记忆（**过闸门**，隐身模式下被拦并转待定区） |
 | `session_mode` | 查询/切换 normal / incognito / blank / ghost（**只能调向更私密**，放宽需用户操作） |
-| `list_staged` / `promote` / `discard` | 查看待定区 / 挑选保存 / 丢弃 |
-| `audit_log` / `session_receipt` | 审计流水 / 会话回执 |
+| `list_staged` / `discard` | 查看或丢弃当前会话可见的待定条目；挑选长期保存由用户在 CLI 或审计台操作 |
+| `audit_log` / `session_receipt` | 当前会话的审计元数据与回执；审计正文摘录只在 CLI 或审计台查看 |
 | `get_memory` / `delete_memory` / `restore_memory` | 读全文 / 删除（进回收站）/ 恢复 |
-| `wipe_source` | 抹除某来源的全部记忆（软删除；物理抹除请用 CLI `wipe --hard`，模型不可调用） |
+| `answer_first` | 开始独立作答、查询阶段或提交方案；仅用户可开启对照或取消 |
 | `memory_stats` | 运行状态 |
 
 ---
@@ -494,8 +561,10 @@ OwnMem 管得住**经过 OwnMem 通道**的记忆读写。harness 自带的记�
 
 审计账本同样有边界，说清楚：
 
-- 审计流水默认会留存写入/拦截内容的**前 120 字摘录**（召回留存 80 字），这是「可查的账」的一部分。介意的话设 `OWNMEM_AUDIT_DETAIL=hash`，账本只记内容指纹、不留原文。
-- `wipe` 默认进回收站（可恢复）；`wipe --hard` 物理删除并收缩数据库，**同时清空这些记忆在审计里的内容摘录**。隐身模式被拦内容因没有记忆 ID 关联，其摘录无法被 --hard 定向清除——同一拓扑下，`OWNMEM_AUDIT_DETAIL=hash` 是彻底方案。
+- `incognito` 的待定正文会暂存于本地，手动丢弃和 `staged-prune` 会从当前库清除条目及关联审计摘录。`incognito` 和 `ghost` 都跳过会话沉淀。升级旧库时会清除无法关联到待定条目的旧审计摘录，保留事件与待定正文。`OWNMEM_AUDIT_DETAIL=hash` 可将今后的正文摘录改为指纹。
+- 同一聊天用稳定会话 ID 管模式。网关缺少稳定 ID 时转发原始请求，MCP 若配置为 hook 绑定且无法确认身份则暂停读写。仅 MCP 模式按独立进程识别会话。[接入说明](docs/claude-code-hook.md) · [网关会话规则](docs/gateway.md)
+- 批量 `wipe` 和永久 `purge` 由用户在 CLI 执行。`wipe` 默认只移入回收站；`wipe --hard` 也删除匹配的回收站条目。两条永久删除路径都会清理按记忆关联的审计摘录和沉淀副本。已导出的备份、客户端对话、自写的沉淀备注和未关联记忆 ID 的既有审计摘录不在清理范围内。
+- `ownmem import --replace` 仅接受完整且格式受支持的 OwnMem 备份；替换失败不会清空原库。
 - 会话模式只能**调紧不能调松**（通过 MCP 的模型侧）；放宽模式必须由用户在 CLI 或审计台操作。
 
 > 可验证的局部诚实，胜过不可验证的全局承诺。
@@ -507,16 +576,16 @@ OwnMem 管得住**经过 OwnMem 通道**的记忆读写。harness 自带的记�
 ```
 ownmem/
 ├── ownmem/
-│   ├── core/          # 内核：SQLite 存储、BM25 检索、双判据判重、容量淘汰、审计、会话模式
+│   ├── core/          # 内核：SQLite 存储、BM25 检索、双判据判重、存量重复体检、容量淘汰、审计、会话模式
 │   ├── gateway/       # 咽喉层：recall 自动召回 / policy 写入闸门 + 挑选保存 / audit 审计
 │   ├── mcp_stdio.py   # 零依赖 MCP stdio 实现（initialize / tools/list / tools/call）
-│   ├── mcp_server.py  # 18 个 MCP 工具
+│   ├── mcp_server.py  # MCP 工具与会话约束
 │   ├── cli.py         # 命令行 + hook 入口（UserPromptSubmit / SessionEnd）
 │   └── webui.py       # Web 审计台（带 Host/Origin/专有头三重跨站防护）
 └── tests/test_e2e.py  # 端到端测试（20+ 项）
 ```
 
-数据目录：`~/.ownmem/ownmem.db`（可用 `OWNMEM_HOME` 覆盖）。全部本地，无任何网络上传。
+数据目录：`~/.ownmem/ownmem.db`（可用 `OWNMEM_HOME` 覆盖）。OwnMem 本地落库；接入模型后，被召回的内容可随模型请求发送。
 
 ### 为什么自己实现 MCP stdio
 
@@ -527,8 +596,13 @@ ownmem/
 ## 开发
 
 ```bash
-python tests/test_e2e.py     # 端到端测试，使用临时数据目录，不污染真实记忆
+python tests/test_e2e.py     # 端到端回归，使用临时数据目录，不污染真实记忆
+python tests/test_dedup.py   # 判重与存量重复体检
+PYTHONPATH=. sh -c 'for f in tests/test_*.py; do python "$f" || exit 1; done'   # 全量
 ```
+
+CI 在 Python 3.10–3.13 上跑同一套测试。动手前请先读 [CONTRIBUTING.md](CONTRIBUTING.md)，
+尤其是「不许把真实用户数据带进仓库」那一条。
 
 ## License
 

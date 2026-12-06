@@ -48,10 +48,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ownmem.core import proc  # noqa: E402
 
-HOME = r"C:\Users\34913\ownmem"
+HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_PORT = 8787
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_PORT
-PY312 = r"C:\Users\34913\AppData\Local\Programs\Python\Python312\python.exe"
+PY312 = sys.executable
 LOG = os.path.join(HOME, "webui.log")
 
 DETACHED_PROCESS = 0x00000008
@@ -122,8 +122,7 @@ _LAUNCHER_LINES = [
     "  Dim cands, k",
     "  cands = Array( _",
     r'    home & "\.venv\Scripts\python.exe", _',
-    '    "@PY@", _',
-    r'    "C:\Users\34913\miniconda3\python.exe")',
+    '    "@PY@")',
     "  For k = 0 To UBound(cands)",
     "    If fso.FileExists(cands(k)) Then",
     "      FindPython = cands(k)",

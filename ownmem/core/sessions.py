@@ -18,7 +18,7 @@ import os
 import sqlite3
 import uuid
 
-from . import audit, db
+from . import audit, categories, db
 
 MODES = {
     "normal": {"read": True, "write": True, "label": "正常", "desc": "常规：可读可写"},
@@ -122,6 +122,7 @@ def touch_session(
                 "agent": agent or "unknown",
                 "mode": normalize_mode(db.get_setting(conn, "default_mode", "normal")),
                 "project": db.get_setting(conn, "default_project", ""),
+                "categories": "",
                 "started_at": audit.now(),
                 "updated_at": audit.now(),
                 "ended_at": "",
@@ -130,8 +131,11 @@ def touch_session(
         # 新会话继承默认模式——否则审计台上设的「默认模式」永远轮不到生效
         initial_mode = normalize_mode(db.get_setting(conn, "default_mode", "normal"))
         initial_project = db.get_setting(conn, "default_project", "")
+        # OR IGNORE：两个 hook 进程可能同时认定「会话不存在」并抢着创建，
+        # 裸 INSERT 会让慢的那个撞 UNIQUE 约束直接炸掉本轮请求。
+        # 抢输了没关系——下面重读一次，拿到的就是赢家建好的那条。
         conn.execute(
-            "INSERT INTO sessions(id, agent, mode, project, started_at, updated_at) VALUES(?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO sessions(id, agent, mode, project, started_at, updated_at) VALUES(?,?,?,?,?,?)",
             (session_id, agent or "unknown", initial_mode, initial_project, audit.now(), audit.now()),
         )
         row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
@@ -230,6 +234,22 @@ def resolve_project(
     return get_project(conn, session_id)
 
 
+def get_categories(conn: sqlite3.Connection, session_id: str) -> tuple[str, ...]:
+    row = conn.execute("SELECT categories FROM sessions WHERE id=?", (session_id,)).fetchone()
+    return categories.parse_scope(row["categories"]) if row else ()
+
+
+def set_categories(conn: sqlite3.Connection, session_id: str, raw: str, *, agent: str = "cli") -> tuple[str, ...]:
+    allowed = categories.parse_scope(raw)
+    with db.transaction(conn):
+        touch_session(conn, session_id, agent=agent)
+        conn.execute("UPDATE sessions SET categories=?, updated_at=? WHERE id=?",
+                     (",".join(allowed), audit.now(), session_id))
+        audit.log(conn, "category_scope", agent=agent, session_id=session_id,
+                  detail="可读分类：" + ("、".join(categories.LABELS[item] for item in allowed) or "全部"))
+    return allowed
+
+
 def end_session(conn: sqlite3.Connection, session_id: str) -> None:
     conn.execute("UPDATE sessions SET ended_at=?, updated_at=? WHERE id=?", (audit.now(), audit.now(), session_id))
     audit.log(conn, "session_end", session_id=session_id, mode=get_mode(conn, session_id))
@@ -271,7 +291,8 @@ def af_clear(conn: sqlite3.Connection, session_id: str) -> None:
 def list_sessions(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
     rows = conn.execute(
         "SELECT s.*, "
-        "(SELECT COUNT(*) FROM audit_log a WHERE a.session_id=s.id AND a.event='recall') AS recalls, "
+        "(SELECT COUNT(*) FROM audit_log a WHERE a.session_id=s.id AND a.event='recall_turn') AS recalls, "
+        "(SELECT COUNT(*) FROM audit_log a WHERE a.session_id=s.id AND a.event='mcp_read_request') AS mcp_queries, "
         "(SELECT COUNT(*) FROM audit_log a WHERE a.session_id=s.id AND a.event='write') AS writes, "
         "(SELECT COUNT(*) FROM audit_log a WHERE a.session_id=s.id AND a.event='write_blocked') AS blocked "
         "FROM sessions s ORDER BY s.updated_at DESC LIMIT ?",

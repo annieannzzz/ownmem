@@ -14,8 +14,8 @@ import sys
 import time
 import urllib.request
 
-HOME = r"C:\Users\34913\ownmem"
-PY = r"C:\Users\34913\AppData\Local\Programs\Python\Python312\python.exe"
+HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
 PORT = "8799"
 LOG = os.path.join(os.environ["TEMP"], "ownmem_quote_test.log")
 

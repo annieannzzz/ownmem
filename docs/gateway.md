@@ -33,17 +33,17 @@ harness ──▶ 127.0.0.1:8790（OwnMem 网关）──▶ 真实模型 API
 
 ```bash
 # 1. 起网关
-ownmem gateway --port 8790 --upstream https://token.sensenova.cn/v1 --agent my-agent
+ownmem gateway --port 8790 --upstream https://api.example.com/v1 --agent my-agent
 
 # 也可以用环境变量代替参数
-set OWNMEM_UPSTREAM=https://token.sensenova.cn/v1
+set OWNMEM_UPSTREAM=https://api.example.com/v1
 set OWNMEM_AGENT=my-agent
 ownmem gateway --port 8790
 ```
 
 ```
 2. 改 harness 的 base_url：
-   https://token.sensenova.cn/v1   →   http://127.0.0.1:8790/v1
+   https://api.example.com/v1   →   http://127.0.0.1:8790/v1
    （apiKey、模型名、其它参数一律不动）
 ```
 
@@ -82,11 +82,11 @@ ownmem mode blank --session <会话ID>            # 只改某个会话（ID 在�
 
 网关的会话 ID 规则（按优先级）：
 
-1. 请求头带 `X-OwnMem-Session` 就用它（脚本/测试指定用）
-2. 否则按**对话指纹**自动分账：`proxy:<agent>:<10位哈希>`，哈希取自
-   模型名 + 首条系统提示 + 首条用户消息——同一段对话逐轮稳定归入同一会话，
-   不同对话互不混淆，且哈希不泄露内容
-3. 取不到稳定前缀时退化为 `proxy:<agent>`（常驻会话）
+1. 由接入端为每场聊天设置 `X-OwnMem-Session` 请求头。单会话专用网关也可在启动前设置 `OWNMEM_SESSION`。
+2. `--agent codex` 时优先采用 Codex 的 `thread-id`，兼容 `session-id` 和旧版 `session_id`。
+3. Responses 请求可以提供 `conversation` ID。用增量 `previous_response_id` 续聊的客户端应持续提供同一个会话头或 `conversation` ID。
+
+无法确认会话时，网关转发原始请求并记录 `skip:missing-session-id`。只有 `base_url` 配置且无法传递稳定会话身份的客户端，可以用原生 hook 或 MCP 接入记忆。
 
 会话 ID 在审计台「会话」页或 `ownmem sessions` 里能看到。
 
@@ -97,9 +97,8 @@ ownmem mode blank --session <会话ID>            # 只改某个会话（ID 在�
 
 - 只监听 `127.0.0.1`，局域网/外网访问不到；校验 Host 头，DNS 重绑定被拒
 - `Authorization` 等头部**只做转发，不落盘、不写日志**
-- 记忆库仍是本机 SQLite（`~/.ownmem`），没有任何数据外发
-- **记忆侧出任何故障都放行原始请求**（fail-open）——网关坏了最多没记忆，
-  不会卡死你正在跑的任务；但请求会失败，所以**别在关键任务中途改配置**
+- 记忆库保存在本机 SQLite（`~/.ownmem`）。注入的记忆随请求发给上游模型。
+- 记忆查询、渲染或审计报错时发送原始请求字节。网关逐轮审计记录的是成功准备转发的内容，上游仍可能拒绝请求。
 - 要摘掉网关，把 `base_url` 改回原值即可；网关活没活着可以探测：
   `curl http://127.0.0.1:8790/ownmem/health`
 

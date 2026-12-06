@@ -86,8 +86,8 @@ def wait_port(port: int, timeout: float = 20.0) -> bool:
     return False
 
 
-def ask(port: int, text: str) -> None:
-    """模拟 harness 发一轮对话请求（带显式会话头）。"""
+def ask(port: int, text: str, session: str = SESSION) -> None:
+    """模拟 harness 发一轮对话请求。"""
     body = json.dumps({
         "model": "fake-model",
         "messages": [
@@ -95,23 +95,12 @@ def ask(port: int, text: str) -> None:
             {"role": "user", "content": text},
         ],
     }).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if session:
+        headers["X-OwnMem-Session"] = session
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
-        headers={"Content-Type": "application/json", "X-OwnMem-Session": SESSION},
-    )
-    with urllib.request.urlopen(req, timeout=25) as r:
-        r.read()
-
-
-def ask_no_session(port: int, text: str, model: str = "fake-model") -> None:
-    """不带会话头——真实 harness 的默认形态，会话靠对话指纹自动分账。"""
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": text}],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=25) as r:
         r.read()
@@ -144,10 +133,14 @@ def main() -> int:
     sys.path.insert(0, ROOT)
     from ownmem.core import db, sessions          # noqa: E402
     from ownmem.gateway import guarded_write      # noqa: E402
+    # 直接引用实现里的标题常量，别把措辞硬编码进测试：
+    # recall_context 早就不渲染旧的 HEADER 了，硬编码会让 normal 用例假失败、
+    # blank/ghost 用例假通过（"not in" 恒为真），测试等于空转。
+    from ownmem.gateway.recall import RELATED_HEADER  # noqa: E402
 
     # 0. 种一条记忆（真实库路径）
     conn = db.connect(Path(HOME) / "ownmem.db")
-    guarded_write(conn, "安宇正在开发 OwnMem 的模型网关：靠改 base_url 在 LLM 请求层注入记忆，"
+    guarded_write(conn, "团队正在开发 OwnMem 的模型网关：靠改 base_url 在 LLM 请求层注入记忆，"
                         "不依赖任何 harness 的 hook 支持。", session_id=SESSION,
                    agent="seed", importance="high")
     conn.close()
@@ -172,7 +165,7 @@ def main() -> int:
         # ---- 用例 1：normal ----
         ask(GW_PORT, "OwnMem 的模型网关做完了吗")
         got = injected_text()
-        hit1 = "OwnMem 自动召回" in got and "base_url" in got
+        hit1 = RELATED_HEADER in got and "base_url" in got
         print(f"[2] normal 模式：上游收到 {len(RECEIVED[-1].get('messages', []))} 条消息，"
               f"注入={'有' if hit1 else '无'} {'✓' if hit1 else '✗'}")
         ok &= hit1
@@ -183,7 +176,7 @@ def main() -> int:
         conn.close()
         ask(GW_PORT, "OwnMem 的模型网关做完了吗")
         got = injected_text()
-        hit2 = "OwnMem 自动召回" not in got
+        hit2 = RELATED_HEADER not in got
         print(f"[3] blank 模式：注入={'无' if hit2 else '有'} {'✓' if hit2 else '✗'}（白纸生效）")
         ok &= hit2
 
@@ -192,7 +185,7 @@ def main() -> int:
         sessions.set_mode(conn, SESSION, "ghost", agent=AGENT)
         conn.close()
         ask(GW_PORT, "OwnMem 的模型网关做完了吗")
-        hit3 = "OwnMem 自动召回" not in injected_text()
+        hit3 = RELATED_HEADER not in injected_text()
         print(f"[4] ghost 模式：注入={'无' if hit3 else '有'} {'✓' if hit3 else '✗'}（双断生效）")
         ok &= hit3
 
@@ -208,7 +201,7 @@ def main() -> int:
         with urllib.request.urlopen(req, timeout=25) as r:
             r.read()
         instr = RECEIVED[-1].get("instructions", "")
-        hit5 = "OwnMem 自动召回" in instr
+        hit5 = RELATED_HEADER in instr
         print(f"[5] Responses 格式（Codex）：注入={'有' if hit5 else '无'} {'✓' if hit5 else '✗'}")
         ok &= hit5
 
@@ -230,21 +223,22 @@ def main() -> int:
         # ---- 用例 7：注入位置——记忆必须排在 harness 系统提示之后 ----
         ask(GW_PORT, "OwnMem 的模型网关做完了吗")
         sys_txt = injected_text()
-        pos_ok = (-1 < sys_txt.find("编码助手") < sys_txt.find("OwnMem 自动召回"))
+        pos_ok = (-1 < sys_txt.find("编码助手") < sys_txt.find(RELATED_HEADER))
         print(f"[7] 注入位置：记忆在 harness 系统提示之后 {'✓' if pos_ok else '✗'}")
         ok &= pos_ok
 
-        # ---- 用例 8：对话指纹——不带会话头的两段对话自动分成两个会话 ----
-        ask_no_session(GW_PORT, "第一段对话的独有开场白甲甲甲")
-        ask_no_session(GW_PORT, "第二段对话的独有开场白乙乙乙")
+        # ---- 用例 8：相同开场白有独立会话，未知会话只转发 ----
+        question = "OwnMem 的模型网关做完了吗"
+        ask(GW_PORT, question, "chat-alpha")
+        ask(GW_PORT, question, "chat-beta")
+        ask(GW_PORT, question, "")
         conn = db.connect(Path(HOME) / "ownmem.db")
         fp_rows = conn.execute(
-            "SELECT COUNT(DISTINCT id) c FROM sessions WHERE id LIKE ?",
-            ("proxy:" + AGENT + ":%",),
+            "SELECT COUNT(DISTINCT id) c FROM sessions WHERE id IN ('chat-alpha','chat-beta')",
         ).fetchall()
         conn.close()
-        fp_ok = fp_rows[0]["c"] >= 2
-        print(f"[8] 对话指纹：两段对话分成 {fp_rows[0]['c']} 个独立会话 {'✓' if fp_ok else '✗'}")
+        fp_ok = fp_rows[0]["c"] == 2 and RELATED_HEADER not in injected_text()
+        print(f"[8] 同文双会话隔离，未知会话跳过注入 {'✓' if fp_ok else '✗'}")
         ok &= fp_ok
 
         # ---- 用例 9：health 端点 ----
@@ -274,7 +268,7 @@ def main() -> int:
         gw3 = subprocess.Popen(
             [PY, "-u", "-m", "ownmem.gateway.proxy", "--port", "8793",
              "--upstream", f"http://127.0.0.1:{UP_PORT}/v1", "--agent", AGENT,
-             "--db", r"C:\ownmem-不存在目录-fail-open-test\ownmem.db"],
+             "--db", str(Path(HOME) / "missing-directory" / "ownmem.db")],
             cwd=ROOT, env={**os.environ},
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -284,7 +278,7 @@ def main() -> int:
             }).encode("utf-8")
             req = urllib.request.Request(
                 "http://127.0.0.1:8793/v1/chat/completions", data=body,
-                headers={"Content-Type": "application/json"})
+                headers={"Content-Type": "application/json", "X-OwnMem-Session": SESSION})
             with urllib.request.urlopen(req, timeout=25) as r:
                 resp = json.loads(r.read().decode("utf-8"))
             fo_ok = resp.get("object") == "chat.completion"

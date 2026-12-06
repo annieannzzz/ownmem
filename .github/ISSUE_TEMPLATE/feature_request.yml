@@ -1,0 +1,53 @@
+name: Feature request
+description: Suggest an improvement to the memory control layer
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the **problem** before the solution. OwnMem deliberately keeps a small surface area, so "why is this needed" matters more than the implementation sketch.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you hitting?
+      description: A concrete situation where current behaviour falls short
+      placeholder: "When I have several agents writing to the same library, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part does this touch?
+      options:
+        - Recall / injection
+        - Write gate / quality
+        - Governance / duplicates / supersede
+        - MCP / hook / gateway integration
+        - Web audit console
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Is there a way to solve this with existing commands or configuration?
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Does the proposal respect these?
+      options:
+        - label: It does not require a third-party dependency
+          required: false
+        - label: It does not silently delete, merge or rewrite memories without user confirmation
+          required: false
+        - label: It keeps all data local
+          required: false

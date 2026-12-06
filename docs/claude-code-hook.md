@@ -41,7 +41,7 @@ Windows 上如果 `ownmem` 不在 PATH，用模块方式：
 }
 ```
 
-配置后重启 Claude Code，用 `/mcp` 应该能看到 `ownmem` 以及 14 个工具。
+配置后重启 Claude Code，用 `/mcp` 查看 `ownmem`。仅使用 MCP 时，在环境字段加 `"OWNMEM_SESSION_BINDING": "process"`，或运行 `ownmem setup claude` 获取配置。
 
 ---
 
@@ -117,7 +117,7 @@ echo '{"session_id":"s_test","prompt":"我上次说的那个方案是什么","ho
 | `OWNMEM_DUP_THRESHOLD` | 判重阈值（0–1） | 0.6 |
 | `OWNMEM_AUDIT_DETAIL` | 审计详情留存：`content`（默认，留摘录）/ `hash`（只留内容指纹） | `content` |
 
-Claude Code 的 hook payload 自带 `session_id`，OwnMem 会用它作为会话 ID——所以同一会话里切模式、看回执都能对上。hook 每次召回还会刷新一个按 agent 隔离的桥接设置，同一对话里的 MCP 工具读写会自动对齐到同一会话，回执是一张完整的账。
+Claude Code 的 hook payload 自带 `session_id`。OwnMem 只在 hook 和 MCP 都能识别出同一个客户端进程时桥接会话。接入方也可以为每个独立客户端实例同时给 hook 和 MCP 配置唯一的 `OWNMEM_CLIENT_ID`，或给每场聊天直接传 `OWNMEM_SESSION`。如果一个进程报告多个会话 ID，桥接暂停，直到在新的独立进程中建立身份。用审计台的会话列表查 ID，再按会话切模式。[三步上手](../README.md#三步上手)
 
 ---
 
@@ -125,9 +125,9 @@ Claude Code 的 hook payload 自带 `session_id`，OwnMem 会用它作为会话 
 
 ```bash
 ownmem mode            # 当前模式
-ownmem mode blank      # 这轮开始别用旧记忆回答我
-ownmem mode incognito  # 这轮说什么都别记
-ownmem receipt         # 本次会话的记忆账单
+ownmem mode blank --session <ID>
+ownmem mode incognito --session <ID>
+ownmem receipt --session <ID>
 ownmem ui              # 审计台（看 agent 到底记了什么）
 ```
 

@@ -155,6 +155,28 @@ def main() -> int:
     s, _ = req("GET", "/api/definitely-not-a-route")
     check("未知路由返回 404", s == 404)
 
+    # ---- 整本导出：也要专有头（否则任意网页可强制下载全部隐私）----
+    s, _ = req("GET", "/api/export", headers={"X-OwnMem-UI": ""})
+    check("缺少专有头的导出被拒（CSRF）", s == 403)
+    s, d = jreq("GET", "/api/export")
+    check("带专有头的导出 200", s == 200 and isinstance(d, dict))
+    check("导出是全量账本（六张表齐全）",
+          d and d.get("app") == "OwnMem"
+          and all(k in d for k in ("memories", "trash", "audit", "sessions", "digests", "settings")))
+    check("导出包含刚写入的记忆",
+          d and any("截图通道" in m.get("content", "") for m in d["memories"]))
+    check("导出设置不含会话级瞬态键",
+          d and not any(k.startswith(("active_session:", "af:", "af_answer:"))
+                        for k in d["settings"]))
+    check("前端导出走按钮+fetch（不再是裸链接）",
+          'id="export-btn"' in html and '<a href="/api/export"' not in html)
+
+    # ---- 分页参数封顶：?limit=1e9 不该炸也不该真取十亿条 ----
+    s, d = jreq("GET", "/api/audit?limit=999999999")
+    check("超大 limit 被封顶且正常返回", s == 200 and d and isinstance(d["items"], list))
+    s, d = jreq("GET", "/api/memories?limit=abc")
+    check("非法 limit 回落默认值", s == 200 and d and isinstance(d["items"], list))
+
     httpd.shutdown()
     httpd.server_close()
 
@@ -164,6 +186,15 @@ def main() -> int:
             print("  失败项：" + f)
     print(f"（测试数据目录 {TMP}，可安全删除）")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

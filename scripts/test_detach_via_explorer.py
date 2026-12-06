@@ -27,7 +27,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import whopid  # noqa: E402
 
-PY = r"C:\Users\34913\AppData\Local\Programs\Python\Python312\python.exe"
+PY = sys.executable
 SLEEP_SEC = 25
 
 

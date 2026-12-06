@@ -18,8 +18,8 @@ import sqlite3
 import string
 from datetime import datetime
 
-from . import audit, sessions
-from .store import KIND_LABELS
+from . import audit, db, sessions
+from .store import KIND_LABELS, MemoryStore
 
 MAX_WRITES = 8
 MAX_TOPICS = 6
@@ -37,7 +37,7 @@ def _session_row(conn: sqlite3.Connection, session_id: str):
     return conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
 
 
-def _writes(conn: sqlite3.Connection, session_id: str) -> list[dict]:
+def _writes(conn: sqlite3.Connection, session_id: str, project: str) -> list[dict]:
     """本次会话真正落盘的记忆（含挑选保存的）。
 
     只认 write / promote：被闸门拦下的、进待定区的都不算——沉淀必须与
@@ -47,8 +47,9 @@ def _writes(conn: sqlite3.Connection, session_id: str) -> list[dict]:
         "SELECT m.id, m.content, m.importance, m.kind, MIN(a.seq) AS first_seq "
         "FROM audit_log a JOIN memories m ON m.id = a.memory_id "
         "WHERE a.session_id=? AND a.event IN ('write','promote') AND a.memory_id<>'' "
+        "AND m.status='active' AND m.project IN ('', ?) "
         "GROUP BY m.id ORDER BY first_seq",
-        (session_id,),
+        (session_id, project),
     ).fetchall()
     return [
         {
@@ -61,27 +62,30 @@ def _writes(conn: sqlite3.Connection, session_id: str) -> list[dict]:
     ]
 
 
-def _topics(conn: sqlite3.Connection, session_id: str) -> list[str]:
+def _topic_label(content: str) -> str:
+    text = content.strip().replace("\n", " ")
+    return text[:TOPIC_PREVIEW] + ("…" if len(text) > TOPIC_PREVIEW else "")
+
+
+def _topics(conn: sqlite3.Connection, session_id: str, project: str) -> list[dict]:
     """本次会话被召回最多的记忆，用作「聊过什么」的近似标签。
 
     刻意不存用户的原始提问：那是另一类数据（对话内容），存进来会让
     「我只看得到记忆」变成「我还留着你每句话」。这里只记「哪几条记忆被反复用到」。
     """
     rows = conn.execute(
-        "SELECT m.content, COUNT(*) AS n "
+        "SELECT m.id, m.content, COUNT(*) AS n "
         "FROM audit_log a JOIN memories m ON m.id = a.memory_id "
-        "WHERE a.session_id=? AND a.event='recall' AND a.memory_id<>'' "
-        "GROUP BY m.id ORDER BY n DESC LIMIT ?",
-        (session_id, MAX_TOPICS),
+        "WHERE a.session_id=? AND a.event IN ('recall','mcp_read') AND a.memory_id<>'' "
+        "AND m.status='active' AND m.project IN ('', ?) "
+        "GROUP BY m.id ORDER BY n DESC, m.id LIMIT ?",
+        (session_id, project, MAX_TOPICS),
     ).fetchall()
-    out: list[str] = []
+    out = []
     for r in rows:
-        text = (r["content"] or "").strip().replace("\n", " ")
-        if not text:
-            continue
-        label = text[:TOPIC_PREVIEW] + ("…" if len(text) > TOPIC_PREVIEW else "")
-        if label not in out:
-            out.append(label)
+        label = _topic_label(r["content"] or "")
+        if label:
+            out.append({"id": r["id"], "label": label})
     return out
 
 
@@ -93,6 +97,32 @@ def _span(started: str, ended: str) -> str:
             return raw[:16] if raw else "?"
 
     return f"{fmt(started)} → {fmt(ended)}"
+
+
+def _labels(topics: list) -> list[str]:
+    return list(dict.fromkeys(t if isinstance(t, str) else t["label"] for t in topics))
+
+
+def _render_text(d: dict) -> str:
+    lines = [
+        f"会话 {d['session_id'][:10]}｜agent={d['agent']}｜项目={d['project'] or '全局'}｜"
+        f"{_span(d['started_at'], d['ended_at'])}｜模式={d['mode']}"
+    ]
+    if d["note"]:
+        lines.append(f"要点：{d['note']}")
+    writes = d["writes"]
+    if writes:
+        parts = []
+        for w in writes[:MAX_WRITES]:
+            label = KIND_LABELS.get(w["kind"], w["kind"])
+            body = w["content"][:PREVIEW] + ("…" if len(w["content"]) > PREVIEW else "")
+            parts.append(f"[{label}]{body}")
+        more = f"（另有 {len(writes) - MAX_WRITES} 条）" if len(writes) > MAX_WRITES else ""
+        lines.append(f"本次写入 {len(writes)} 条：{'；'.join(parts)}{more}")
+    if d["topics"]:
+        lines.append("涉及话题：" + "；".join(_labels(d["topics"])))
+    lines.append(f"账目：读取 {d['recalls']} 条次 / 写入 {d['writes_n']} 条 / 拦截 {d['blocked_n']} 次")
+    return "\n".join(lines)
 
 
 def build(
@@ -110,33 +140,7 @@ def build(
     started = (row["started_at"] if row else "") or ""
     ended = audit.now()
     rec = audit.receipt(conn, session_id)
-    writes = _writes(conn, session_id)
-    topics = _topics(conn, session_id)
-
-    head = (
-        f"会话 {session_id[:10]}｜agent={agent}｜项目={project or '全局'}｜"
-        f"{_span(started, ended)}｜模式={mode}"
-    )
-    lines = [head]
-    if (note or "").strip():
-        # 人给的一句话优先——它是唯一带「意图」的信息，比任何统计都值钱
-        lines.append(f"要点：{note.strip()}")
-    if writes:
-        shown = writes[:MAX_WRITES]
-        parts = []
-        for w in shown:
-            label = KIND_LABELS.get(w["kind"], w["kind"])
-            body = w["content"][:PREVIEW] + ("…" if len(w["content"]) > PREVIEW else "")
-            parts.append(f"[{label}]{body}")
-        more = f"（另有 {len(writes) - len(shown)} 条）" if len(writes) > len(shown) else ""
-        lines.append(f"本次写入 {len(writes)} 条：{'；'.join(parts)}{more}")
-    if topics:
-        lines.append("涉及话题：" + "；".join(topics))
-    lines.append(
-        f"账目：召回 {rec['recalls']} 次 / 写入 {rec['writes']} 条 / 拦截 {rec['write_blocked']} 次"
-    )
-    text = "\n".join(lines)
-    return {
+    d = {
         "id": _new_id(),
         "session_id": session_id,
         "agent": agent,
@@ -145,14 +149,15 @@ def build(
         "started_at": started,
         "ended_at": ended,
         "note": (note or "").strip(),
-        "text": text,
-        "writes": writes,
-        "topics": topics,
+        "writes": _writes(conn, session_id, project),
+        "topics": _topics(conn, session_id, project),
         "recalls": rec["recalls"],
         "writes_n": rec["writes"],
         "blocked_n": rec["write_blocked"],
         "created_at": audit.now(),
     }
+    d["text"] = _render_text(d)
+    return d
 
 
 def save(
@@ -167,7 +172,20 @@ def save(
     空会话不落盘：既没写入也没召回、人也没留要点的那种会话，留下的一行
     「召回 0 次」对下一个接手的人没有任何价值，只会变成噪音。
     """
+    with db.transaction(conn):
+        return _save(conn, session_id, agent=agent, note=note)
+
+
+def _save(conn: sqlite3.Connection, session_id: str, *, agent: str, note: str) -> dict:
     d = build(conn, session_id, agent=agent, note=note)
+    if not sessions.MODES[d["mode"]]["write"]:
+        d["skipped"] = True
+        d["reason"] = "当前模式禁止保存会话沉淀"
+        return d
+    if not sessions.MODES[d["mode"]]["read"]:
+        d["topics"] = []
+        d["recalls"] = 0
+        d["text"] = _render_text(d)
     if not d["note"] and not d["writes"] and d["recalls"] == 0:
         d["skipped"] = True
         return d
@@ -215,14 +233,67 @@ def save(
     return d
 
 
-def _row_to_digest(row: sqlite3.Row) -> dict:
+def _row_to_digest(row: sqlite3.Row, *, raw_topics: bool = False) -> dict:
     d = dict(row)
     for key in ("writes", "topics"):
         try:
-            d[key] = json.loads(d.get(key) or "[]")
+            data = json.loads(d.get(key) or "[]")
+            d[key] = data if isinstance(data, list) else []
         except (json.JSONDecodeError, TypeError):
             d[key] = []
+    d["writes"] = [w for w in d["writes"] if isinstance(w, dict)
+                   and all(isinstance(w.get(k), str) for k in ("id", "content", "kind"))]
+    d["topics"] = [t for t in d["topics"] if isinstance(t, str) or (
+        isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("label"), str)
+    )]
+    if not raw_topics:
+        d["topic_sources"] = [t for t in d["topics"] if isinstance(t, dict)]
+        d["topics"] = _labels(d["topics"])
     return d
+
+
+def forget_memories(conn: sqlite3.Connection, memory_ids: set[str]) -> int:
+    """Rebuild saved digests and clear their audit copies inside the hard-delete transaction."""
+    affected_sessions: set[str] = set()
+    old_labels: set[str] = set()
+    for mid in memory_ids:
+        affected_sessions.update(r[0] for r in conn.execute(
+            "SELECT DISTINCT session_id FROM audit_log WHERE memory_id=? "
+            "AND event IN ('write','promote','recall','mcp_read')", (mid,),
+        ))
+        row = conn.execute("SELECT content FROM memories WHERE id=?", (mid,)).fetchone()
+        if row:
+            old_labels.add(_topic_label(row[0]))
+
+    changed = 0
+    for row in conn.execute("SELECT * FROM session_digests").fetchall():
+        d = _row_to_digest(row, raw_topics=True)
+        writes = [w for w in d["writes"] if w["id"] not in memory_ids]
+        legacy = any(isinstance(t, str) for t in d["topics"])
+        verified_labels: set[str] = set()
+        if legacy:
+            # Older backups kept labels without IDs. Keep a legacy label only if it
+            # can still be mapped to an audited, surviving memory in this session.
+            verified_labels = {t["label"] for t in _topics(conn, d["session_id"], d["project"])
+                               if t["id"] not in memory_ids}
+        topics = [t for t in d["topics"] if (
+            (t in verified_labels and t not in old_labels) if isinstance(t, str)
+            else (t["id"] not in memory_ids)
+        )]
+        if writes == d["writes"] and topics == d["topics"] and d["session_id"] not in affected_sessions:
+            continue
+        if d["note"] or writes or topics:
+            d.update(writes=writes, topics=topics)
+            conn.execute("UPDATE session_digests SET text=?, writes=?, topics=? WHERE id=?", (
+                _render_text(d), json.dumps(writes, ensure_ascii=False),
+                json.dumps(topics, ensure_ascii=False), d["id"],
+            ))
+        else:
+            conn.execute("DELETE FROM session_digests WHERE id=?", (d["id"],))
+        audit.forget_turn_items(conn, {d["id"]})
+        conn.execute("UPDATE audit_log SET detail='' WHERE event IN ('digest_inject','mcp_digest_read') AND memory_id=?", (d["id"],))
+        changed += 1
+    return changed
 
 
 def latest(
@@ -230,6 +301,8 @@ def latest(
     *,
     project: str = "",
     exclude_session: str = "",
+    for_recall: bool = False,
+    categories: tuple[str, ...] = (),
 ) -> dict | None:
     """同项目最近一次沉淀。
 
@@ -238,10 +311,32 @@ def latest(
     """
     rows = conn.execute(
         "SELECT * FROM session_digests WHERE project=? AND session_id<>? "
+        "AND mode NOT IN ('ghost','incognito') "
         "ORDER BY created_at DESC LIMIT 1",
         ((project or "").strip(), exclude_session or ""),
     ).fetchall()
-    return _row_to_digest(rows[0]) if rows else None
+    if not rows:
+        return None
+    item = _row_to_digest(rows[0], raw_topics=for_recall)
+    if not for_recall:
+        return item
+    # A stored digest is a snapshot. Recall honors current project, deletion,
+    # and effective-version rules on each referenced item.
+    store = MemoryStore(conn)
+    where, args = store._active_where(include_superseded=False)
+    available = {row["id"] for row in conn.execute("SELECT id,category FROM memories" + where +
+                 " AND project IN ('', ?)", [*args, project]) if not categories or row["category"] in categories}
+    item["writes"] = [entry for entry in item["writes"] if entry["id"] in available]
+    item["topics"] = [entry for entry in item["topics"] if isinstance(entry, dict) and entry["id"] in available]
+    if categories:
+        item["note"] = ""
+        item["recalls"] = len(item["topics"])
+        item["writes_n"] = len(item["writes"])
+        item["blocked_n"] = 0
+    if not (item["note"] or item["writes"] or item["topics"]):
+        return None
+    item["text"] = _render_text(item)
+    return item
 
 
 def list_recent(conn: sqlite3.Connection, limit: int = 10) -> list[dict]:

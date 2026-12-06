@@ -111,25 +111,25 @@ def main() -> int:
 
     # ---------- 3. 项目隔离 ----------
     store.add("A 项目：科研读文献的进度", agent="t", project="research", skip_dedup=True)
-    store.add("B 项目：小红书推文选题", agent="t", project="xhs", skip_dedup=True)
-    store.add("全局：隐私红线 别用我账号", agent="t", importance="always", skip_dedup=True)
+    store.add("B 项目：短视频推文选题", agent="t", project="beta", skip_dedup=True)
+    store.add("全局：演示用常驻红线，任何项目都要看得见", agent="t", importance="always", skip_dedup=True)
 
     hits_a = store.search("项目进度 选题 红线", limit=10, project="research")
     got_projects = {m.get("project") or "" for m, _ in hits_a}
     check("A 项目只看得到 A + 全局", got_projects <= {"research", ""}, str(sorted(got_projects)))
-    check("A 项目看不到 B 项目的记忆", "xhs" not in got_projects, str(sorted(got_projects)))
+    check("A 项目看不到 B 项目的记忆", "beta" not in got_projects, str(sorted(got_projects)))
     check("全局记忆在任何项目都能召回", "" in got_projects, str(sorted(got_projects)))
 
-    hits_b = store.search("项目进度 选题", limit=10, project="xhs")
+    hits_b = store.search("项目进度 选题", limit=10, project="beta")
     check("B 项目看不到 A 项目的记忆",
-          {m.get("project") or "" for m, _ in hits_b} <= {"xhs", ""},
+          {m.get("project") or "" for m, _ in hits_b} <= {"beta", ""},
           str(sorted({m.get("project") or "" for m, _ in hits_b})))
 
     # 常驻层也要守项目隔离
     res_research = recall.recall_context(conn, "今天聊点啥", session_id=sid, agent="t",
                                         project="research", log=False)
     check("常驻层在项目隔离下仍然注入全局红线",
-          "隐私红线" in res_research["context"], res_research["context"][:120])
+          "常驻红线" in res_research["context"], res_research["context"][:120])
 
     # ---------- 4. 会话沉淀 ----------
     sid1 = sessions.new_session_id()
@@ -180,7 +180,7 @@ def main() -> int:
     # 别的项目看不到这个沉淀
     sid3 = sessions.new_session_id()
     sessions.touch_session(conn, sid3, agent="t")
-    sessions.set_project(conn, sid3, "xhs", agent="t")
+    sessions.set_project(conn, sid3, "beta", agent="t")
     other = recall.recall_context(conn, "推文怎么写", session_id=sid3, agent="t")
     check("别的项目不会串到这份沉淀", "P0 底座" not in other["context"])
 
@@ -204,6 +204,15 @@ def main() -> int:
         print("  失败项：" + f)
     print(f"（测试数据目录 {TMP}，可安全删除）")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

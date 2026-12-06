@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """注意力预算相关行为的回归测试。
 
-起因是第二轮体检的真实数据：同一个记忆库，聊「学促委推文选题」时召回来的
-6 条里 4 条是三周前另一个项目的流水，其中一条还写着「明天（10/11）必须问导员」——
+起因是一次注意力体检：同一个记忆库，聊「季度复盘选题」时召回来的
+6 条里 4 条是三周前另一个项目的流水，其中一条还写着「明天必须把汇总材料交给评审」——
 那天的「明天」早就过去了。这不是浪费注意力，是过期信息在冒充当前事实。
 
 注意力是这里最稀缺的资源：注入预算总共约 5000 字符，任何一条不该出现的记忆，
@@ -21,11 +21,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ownmem.core import db, sessions  # noqa: E402
-from ownmem.core.search import has_time_anchor  # noqa: E402
-from ownmem.core.store import MemoryStore  # noqa: E402
-from ownmem.gateway import recall  # noqa: E402
-
+# OWNMEM_HOME 必须在 import ownmem 之前落位：目前 db.home_dir() 惰性求值
+# 才没出事，但任何模块将来若在 import 期碰到 DB，顺序错了就会写真实 ~/.ownmem
 TMP = tempfile.mkdtemp(prefix="ownmem-attn-")
 os.environ["OWNMEM_HOME"] = TMP
 
@@ -60,7 +57,7 @@ def main() -> int:
     _g, _ = store.add(
         "场景型规则：只有聊到指定话题时才需要，其他话题出现在场等于白占预算。",
         importance="always", agent="test", session_id=sid,
-        tags="when:高数|数学|导数",
+        tags="when:报表|统计|汇总",
     )
     pinned_gated = _g["id"]
 
@@ -68,7 +65,7 @@ def main() -> int:
         r = recall.recall_context(conn, q, session_id=sid, agent="test", log=False)
         return set(r.get("memories", []))
 
-    hot = injected_ids("这道高数题怎么求导，帮忙算一下")
+    hot = injected_ids("这份报表怎么统计汇总，帮忙看一下")
     cold = injected_ids("学校里的栀子花开了，我去拍张照片")
     check("场景命中时常驻规则出场", pinned_gated in hot)
     check("场景未命中时不出场", pinned_gated not in cold)
@@ -90,10 +87,10 @@ def main() -> int:
     gated_ids = {pinned_gated}
     related_part = body.split(recall.RELATED_HEADER)[-1] if recall.RELATED_HEADER in body else ""
     check("被拦下的常驻规则未溜进相关段",
-          not any(i in related_part for i in gated_ids) or pinned_gated in hot)
+          not any(i in related_part for i in gated_ids))
 
     # ---- 时点型 vs 事实型 ----
-    check("相对时间词判为时点型", has_time_anchor("明天必须把报名材料交给导员"))
+    check("相对时间词判为时点型", has_time_anchor("明天必须把汇总材料交给评审"))
     check("日期+待办判为时点型", has_time_anchor("10月15日回执截止"))
     check("纯事实日期不算时点型", not has_time_anchor("2026-09-18 明确定下的协作惯例"))
     check("实测日期不算时点型", not has_time_anchor("2026-09-30 实测：C盘可用 144 GB"))
@@ -133,6 +130,15 @@ def main() -> int:
         print("  失败项：" + f)
     print(f"（测试数据目录 {TMP}，可安全删除）")
     return 1 if FAIL else 0
+
+
+def test_suite() -> None:
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, __file__],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
 
 
 if __name__ == "__main__":

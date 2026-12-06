@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_HOME = Path.home() / ".ownmem"
@@ -37,12 +39,15 @@ CREATE TABLE IF NOT EXISTS memories (
     agent       TEXT NOT NULL DEFAULT 'unknown',
     session_id  TEXT NOT NULL DEFAULT '',
     kind        TEXT NOT NULL DEFAULT 'conclusion',
+    category    TEXT NOT NULL DEFAULT 'uncategorized',
     project     TEXT NOT NULL DEFAULT '',
     superseded_by     TEXT NOT NULL DEFAULT '',
     supersedes        TEXT NOT NULL DEFAULT '',
     recurred          INTEGER NOT NULL DEFAULT 0,
     recurred_agents   TEXT NOT NULL DEFAULT '[]',
     last_recurred_at  TEXT NOT NULL DEFAULT '',
+    evidence_ids      TEXT NOT NULL DEFAULT '[]',
+    effective_on      TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL DEFAULT '',
     hits        INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +68,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     agent       TEXT NOT NULL DEFAULT 'unknown',
     mode        TEXT NOT NULL DEFAULT 'normal',   -- normal | incognito | blank | ghost
     view        TEXT NOT NULL DEFAULT 'normal',   -- normal | result-only | blind-review | cross-check
+    categories  TEXT NOT NULL DEFAULT '',
     project     TEXT NOT NULL DEFAULT '',
     started_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
@@ -99,7 +105,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
     session_id  TEXT NOT NULL DEFAULT '',
     memory_id   TEXT NOT NULL DEFAULT '',
     detail      TEXT NOT NULL DEFAULT '',
-    mode        TEXT NOT NULL DEFAULT ''
+    mode        TEXT NOT NULL DEFAULT '',
+    turn_id     TEXT NOT NULL DEFAULT '',
+    staged_id   TEXT NOT NULL DEFAULT '',
+    metadata    TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id);
@@ -117,7 +126,9 @@ CREATE TABLE IF NOT EXISTS settings (
 # v1 → v2：三本账（kind）、项目隔离（project）、会话沉淀表（session_digests）
 # v2 → v3：取代链（superseded_by / supersedes）、踩坑计数器（recurred / recurred_agents）
 # v3 → v4：会话视角（sessions.view）
-SCHEMA_VERSION = 4
+# v4 → v5：逐轮审计、待定条目关联、记忆来源和生效日期
+# v5 → v6：记忆用途分类、会话分类范围
+SCHEMA_VERSION = 6
 
 # 探测时要确认存在的表（主判据是 user_version，这只是兜底）
 _REQUIRED_TABLES = ("memories", "sessions", "audit_log", "settings", "session_digests")
@@ -127,8 +138,11 @@ _REQUIRED_TABLES = ("memories", "sessions", "audit_log", "settings", "session_di
 _POST_UPGRADE_DDL = """
 CREATE INDEX IF NOT EXISTS idx_mem_project ON memories(project);
 CREATE INDEX IF NOT EXISTS idx_mem_kind    ON memories(kind);
+CREATE INDEX IF NOT EXISTS idx_mem_category ON memories(category, status);
 CREATE INDEX IF NOT EXISTS idx_mem_super   ON memories(superseded_by);
 CREATE INDEX IF NOT EXISTS idx_digest_project ON session_digests(project, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_stage ON audit_log(session_id, staged_id) WHERE staged_id<>'';
+CREATE INDEX IF NOT EXISTS idx_audit_turn ON audit_log(session_id, event, seq);
 """
 
 
@@ -144,6 +158,10 @@ def db_path() -> Path:
 
 
 _initialized: set[str] = set()
+# 首连互斥：webui / 网关是多线程服务，两个请求同时触发首次 DDL 会竞跑
+# （executescript 里的 journal_mode=WAL 要独占锁），输的那条连接抛
+# database is locked 直接打出 traceback——锁一下只付一次纳秒级开销。
+_init_lock = threading.Lock()
 
 
 def _schema_ready(conn: sqlite3.Connection) -> bool:
@@ -181,6 +199,8 @@ def _upgrade(conn: sqlite3.Connection) -> None:
     mem_cols = _columns(conn, "memories")
     if "kind" not in mem_cols:
         conn.execute("ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'conclusion'")
+    if "category" not in mem_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN category TEXT NOT NULL DEFAULT 'uncategorized'")
     if "project" not in mem_cols:
         conn.execute("ALTER TABLE memories ADD COLUMN project TEXT NOT NULL DEFAULT ''")
     # v3：全部给空默认值 = 旧数据「没有被取代过、没复发过」，行为与升级前一致
@@ -194,12 +214,26 @@ def _upgrade(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE memories ADD COLUMN recurred_agents TEXT NOT NULL DEFAULT '[]'")
     if "last_recurred_at" not in mem_cols:
         conn.execute("ALTER TABLE memories ADD COLUMN last_recurred_at TEXT NOT NULL DEFAULT ''")
+    if "evidence_ids" not in mem_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN evidence_ids TEXT NOT NULL DEFAULT '[]'")
+    if "effective_on" not in mem_cols:
+        conn.execute("ALTER TABLE memories ADD COLUMN effective_on TEXT NOT NULL DEFAULT ''")
     ses_cols = _columns(conn, "sessions")
     if "project" not in ses_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN project TEXT NOT NULL DEFAULT ''")
     if "view" not in ses_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN view TEXT NOT NULL DEFAULT 'normal'")
-    conn.executescript(_POST_UPGRADE_DDL)
+    if "categories" not in ses_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN categories TEXT NOT NULL DEFAULT ''")
+    audit_cols = _columns(conn, "audit_log")
+    for column, default in (("turn_id", ""), ("staged_id", ""), ("metadata", "{}")):
+        if column not in audit_cols:
+            conn.execute(f"ALTER TABLE audit_log ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+    if "staged_id" not in audit_cols:
+        # Legacy events have no reliable link to a live or previously discarded candidate.
+        from .audit import redact_legacy_staging
+
+        redact_legacy_staging(conn)
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
@@ -212,13 +246,48 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(p), timeout=8.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     key = str(p)
-    if key not in _initialized:
-        if not _schema_ready(conn):
-            conn.executescript(SCHEMA)
-            _upgrade(conn)
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        _initialized.add(key)
+    try:
+        if key not in _initialized:
+            with _init_lock:
+                if key not in _initialized:
+                    if not _schema_ready(conn):
+                        conn.executescript(SCHEMA)
+                        with transaction(conn):
+                            _upgrade(conn)
+                            for statement in _POST_UPGRADE_DDL.split(";"):
+                                if statement.strip():
+                                    conn.execute(statement)
+                            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    _initialized.add(key)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    """把一组写操作包进一个事务：要么全成，要么全不成，且只刷一次盘。
+
+    为什么需要它：连接是 autocommit（isolation_level=None），逐条 execute
+    各自成一个事务、各自 fsync——召回一次要写十几条审计，就是十几次刷盘。
+    包起来之后一次 COMMIT 只刷一次，并发写也拿到原子性（待定区的
+    读-改-写不再怕两个进程互相覆盖）。
+
+    可重入：已在一个事务里时直接参与外层事务，不再 BEGIN（SQLite 不允许
+    事务嵌套），提交/回滚由最外层负责。
+    """
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 # ---------------------------------------------------------------------------

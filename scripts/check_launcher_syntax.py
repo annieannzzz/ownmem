@@ -7,7 +7,7 @@
 import os
 import subprocess
 
-SRC = r"C:\Users\34913\ownmem\scripts\ownmem-audit-console.vbs"
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ownmem-audit-console.vbs")
 DST = os.path.join(os.environ["TEMP"], "ownmem_launcher_syntaxcheck.vbs")
 
 with open(SRC, encoding="utf-8") as f:

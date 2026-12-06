@@ -20,6 +20,9 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .core.bridge import SessionBindingError
+from .core.text import strip_bom
+
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",
     "2025-03-26",
@@ -84,6 +87,8 @@ class StdioMCPServer:
             }
         try:
             text = tool.handler(**args)
+        except SessionBindingError as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         except TypeError as exc:
             return {
                 "content": [{"type": "text", "text": f"参数错误：{exc}"}],
@@ -137,7 +142,9 @@ class StdioMCPServer:
     def serve_forever(self) -> None:
         # 协议通道必须是确定性的编码：Windows 宿主不设 PYTHONUTF8 时管道默认 GBK，
         # 工具返回文本里的任何生僻字符都会让整个服务崩掉。输出统一 ASCII 转义。
-        for stream in (sys.stdout, sys.stderr):
+        # stdin 同样要重设：宿主发来的工具入参是 UTF-8，按 GBK 解码轻则乱码、
+        # 重则 UnicodeDecodeError 直接杀死读循环（迭代不在 try 里）。
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, ValueError):
@@ -145,7 +152,9 @@ class StdioMCPServer:
         self._log(f"ready: {self.name} {self.version}，工具 {len(self.tools)} 个（stdio）")
         stdout = sys.stdout
         for raw in sys.stdin:
-            line = raw.strip()
+            # 带 BOM 的行也要认：Windows 上 PowerShell 管道、部分编码器会在
+            # JSON 前面塞 U+FEFF，json.loads 会直接判非法，整行被丢掉。
+            line = strip_bom(raw)
             if not line:
                 continue
             try:

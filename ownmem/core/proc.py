@@ -14,39 +14,70 @@ from __future__ import annotations
 
 import ctypes
 import datetime
-from ctypes import wintypes
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_IS_WINDOWS = sys.platform == "win32"
 
 # 由桌面 shell 托管的父进程名：链里出现它们，说明进程不是 agent 会话拉起的
 SHELL_HOSTS = ("explorer.exe", "wscript.exe", "cscript.exe")
 
 
-class _PROCESSENTRY32(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("cntUsage", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-        ("th32ModuleID", wintypes.DWORD),
-        ("cntThreads", wintypes.DWORD),
-        ("th32ParentProcessID", wintypes.DWORD),
-        ("pcPriClassBase", ctypes.c_long),
-        ("dwFlags", wintypes.DWORD),
-        ("szExeFile", ctypes.c_char * 260),
-    ]
+if _IS_WINDOWS:
+    from ctypes import wintypes
 
+    class _PROCESSENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_char * 260),
+        ]
 
-class _FILETIME(ctypes.Structure):
-    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    def _kernel32():
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32)]
+        k.Process32First.restype = wintypes.BOOL
+        k.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32)]
+        k.Process32Next.restype = wintypes.BOOL
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME),
+        ]
+        k.GetProcessTimes.restype = wintypes.BOOL
+        k.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        k.IsProcessInJob.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        return k
 
 
 def _snapshot() -> dict[int, tuple[int, str]]:
-    """一次性抓全进程表：{pid: (ppid, exe名)}。"""
-    k = ctypes.windll.kernel32
+    """一次性抓全进程表：{pid: (ppid, exe名)}。非 Windows 安全返回空表。"""
+    if not _IS_WINDOWS:
+        return {}
+    k = _kernel32()
+    invalid = wintypes.HANDLE(-1).value
     snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap == -1:
+    if not snap or snap == invalid:
         return {}
     entry = _PROCESSENTRY32()
     entry.dwSize = ctypes.sizeof(_PROCESSENTRY32)
@@ -91,8 +122,10 @@ def host(chain_list: list[str]) -> str:
 
 
 def birth(pid: int) -> str:
-    """进程创建时间（本地时间，东八区），查不到返回空串。"""
-    k = ctypes.windll.kernel32
+    """进程创建时间（本机时区），查不到或非 Windows 返回空串。"""
+    if not _IS_WINDOWS:
+        return ""
+    k = _kernel32()
     h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
         return ""
@@ -104,17 +137,21 @@ def birth(pid: int) -> str:
         return ""
     ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
     epoch = 116444736000000000  # 1601-01-01 → 1970-01-01 的 100ns 数
-    t = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=(ticks - epoch) / 10)
-    return (t + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+    t_utc = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(
+        microseconds=(ticks - epoch) / 10
+    )
+    return t_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def in_job(pid: int) -> bool | None:
-    """该进程是否属于某个 Job 对象（None = 查不到）。
+    """该进程是否属于某个 Job 对象（None = 查不到或非 Windows）。
 
     hJob 传 NULL 时回答的是「在任意 Job 里吗」，只能与自身对照，不能断言「在同一个 Job 里」；
     Windows 会给 explorer 等 shell 进程也挂 Job，所以这个值单独看不能判寿命。
     """
-    k = ctypes.windll.kernel32
+    if not _IS_WINDOWS:
+        return None
+    k = _kernel32()
     h = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
         return None
@@ -128,5 +165,38 @@ def in_job(pid: int) -> bool | None:
 
 def self_chain() -> str:
     """本进程的父链，字符串形式（写日志用）。"""
-    import os
     return " <- ".join(chain(os.getpid()))
+
+
+def chat_host(agent: str) -> str:
+    """Identity of a recognized chat host shared by its hook and MCP subprocesses."""
+    names = {"claude-code": {"claude", "claude-code"}, "codex": {"codex", "codex-cli"}}.get(agent)
+    if not names:
+        return ""
+    pid = os.getppid()
+    snapshot = _snapshot() if _IS_WINDOWS else {}
+    for _ in range(12):
+        if pid <= 1:
+            break
+        try:
+            if _IS_WINDOWS:
+                parent, exe = snapshot[pid]
+                started = birth(pid) if Path(exe.lower()).stem in names else ""
+            elif sys.platform.startswith("linux"):
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                prefix, fields = stat.rsplit(") ", 1)
+                exe = prefix.split("(", 1)[1]
+                info = fields.split()
+                parent, started = int(info[1]), info[19]
+            elif sys.platform == "darwin":
+                line = subprocess.check_output(["ps", "-p", str(pid), "-o", "ppid=", "-o", "lstart=", "-o", "comm="],
+                                               text=True, timeout=1, stderr=subprocess.DEVNULL).strip().split(maxsplit=6)
+                parent, started, exe = int(line[0]), "-".join(line[1:6]), line[6]
+            else:
+                break
+        except (KeyError, OSError, ValueError, IndexError, subprocess.SubprocessError):
+            break
+        if Path(exe.lower()).stem in names and started:
+            return f"{pid}-{started}"
+        pid = parent
+    return ""
