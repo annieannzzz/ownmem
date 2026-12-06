@@ -34,6 +34,14 @@ class RecallControlsTests(TestCase):
         self.assertIsNotNone(memory, message)
         return memory["id"]
 
+    def test_terminal_demo_runs_a_handoff_in_a_separate_database(self):
+        command = [sys.executable, "-m", "ownmem.cli", "demo", "--terminal"]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        self.assertIn("Claude Code → OwnMem → Codex", result.stdout)
+        self.assertIn("用普通用户账号跑预发回归", result.stdout)
+        self.assertIn("1 turn · 3 memories · 0 writes", result.stdout)
+        self.assertFalse(audit.list_events(self.conn))
+
     def test_two_hook_clients_never_share_project_or_mode(self):
         for sid, project, mode in (("chat-a", "alpha", "ghost"), ("chat-b", "beta", "normal")):
             sessions.set_project(self.conn, sid, project)

@@ -631,29 +631,35 @@ def _release_instance_lock(lock_path: str) -> None:
         pass
 
 
-def serve(port: int = 8787, open_browser: bool = True) -> None:
+def serve(port: int = 8787, open_browser: bool = True, *, start_page: str = "", reuse_existing: bool = True) -> None:
     url = f"http://127.0.0.1:{port}/"
     # Windows 上 SO_REUSEADDR 允许重复绑定同一端口（第二个实例收不到连接），
     # 所以不能用「bind 失败」判断是否已在运行，必须直接探测 HTTP。
     try:
         with urllib.request.urlopen(url + "api/overview", timeout=1.5):
+            if not reuse_existing:
+                raise SystemExit(f"端口 {port} 已在使用。请用 ownmem demo --port 指定空闲端口。")
             print(f"OwnMem 审计台已在运行：{url}")
             if open_browser:
-                webbrowser.open(url)
+                webbrowser.open(url + start_page)
             return
     except OSError:
         pass
     # 探测之外再加一道锁：挡住「两个进程同时启动、那时谁都还没开始应答」的窗口
     lock_path = _acquire_instance_lock(port)
     if not lock_path:
+        if not reuse_existing:
+            raise SystemExit(f"端口 {port} 已在使用。请用 ownmem demo --port 指定空闲端口。")
         print(f"端口 {port} 上已有 OwnMem 审计台实例在运行，不重复启动。")
         if open_browser:
-            webbrowser.open(url)
+            webbrowser.open(url + start_page)
         return
     try:
         httpd = QuietServer(("127.0.0.1", port), Handler)
     except OSError:
         _release_instance_lock(lock_path)
+        if not reuse_existing:
+            raise SystemExit(f"端口 {port} 已在使用。请用 ownmem demo --port 指定空闲端口。")
         print(f"端口 {port} 被其它程序占用，换个端口：ownmem ui --port 8788")
         return
     global _SERVER
@@ -673,7 +679,7 @@ def serve(port: int = 8787, open_browser: bool = True) -> None:
         print(f"  进程 pid={os.getpid()}")
     print("（Ctrl+C 停止）")
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.6, lambda: webbrowser.open(url + start_page)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

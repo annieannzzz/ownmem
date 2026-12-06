@@ -860,6 +860,10 @@ function route() {
   }
   const view = VIEWS.some(v => v.id === head) ? head : 'overview';
   if (view === 'audit' && query.get('events') === 'all') state.audit.key = false;
+  if (view === 'audit' && query.has('session')) {
+    state.audit.session = query.get('session').trim();
+    $('#audit-session').value = state.audit.session;
+  }
   if (view === 'memories' && query.get('kind')) state.mem.kind = query.get('kind');
   closeDrawer(true);
   showView(view);

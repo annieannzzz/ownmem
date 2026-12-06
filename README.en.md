@@ -1,39 +1,36 @@
 # OwnMem
 
-> **Own your memory.** Your agent's memory should be visible to you, controlled by you, and erasable by you.
+> **Switch agents. Pick up where you left off.** OwnMem gives Claude Code, Codex, and other MCP clients a shared local project memory. A new chat can pick up your decisions, previous mistakes, and next step.
 
-[中文文档](README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[Download the latest release](https://github.com/annieannzzz/ownmem/releases/latest) · [Quickstart](#quickstart) · [中文文档](README.md) · [Changelog](CHANGELOG.md)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![Zero dependencies](https://img.shields.io/badge/dependencies-0-green.svg)](pyproject.toml)
+## What a handoff looks like
 
-OwnMem is a **memory control layer** for AI agents. It turns "what did my agent remember about me?" from a black box into an auditable ledger.
+| Claude Code saves progress | Codex starts a new chat | You inspect the handoff |
+| --- | --- | --- |
+| The migration script passed. The last run missed regular-user permissions. | Recall the release decision and earlier pitfall. Run staging tests with a regular account next. | See which three memories were recalled and which agent wrote them. |
 
-| Pain point | Without OwnMem | With OwnMem |
-|---|---|---|
-| **Memory bias** | An old profile is injected automatically; an incomplete snapshot stands in for the whole person | `blank` mode: no history is injected this turn |
-| **Agents never check memory** | Memory tools rely on the model's initiative, so nobody calls them | Automatic recall through hooks: memory enters context on its own |
-| **Nothing is visible or erasable** | Something was saved behind your back; no way to inspect or remove it | Audit log + session receipt: every read and write leaves a record |
+![OwnMem audit console showing three recalled memories in a synthetic Claude Code to Codex handoff](docs/screenshots/handoff.png)
 
-Zero dependencies (Python standard library only), 100% local data, no telemetry. Works with any agent that can speak MCP — and with agents that cannot, through the model gateway.
-
----
-
-## Install
-
-Requires Python >= 3.10.
+If you have `uv`, run a handoff demo directly from the current source.
 
 ```bash
-git clone https://github.com/annieannzzz/ownmem.git
-cd ownmem
-pip install -e .
-ownmem doctor
+uvx --from https://github.com/annieannzzz/ownmem/archive/refs/heads/main.zip ownmem demo --terminal
 ```
 
-Run `ownmem setup codex --hooks` or `ownmem setup claude --hooks` to print the client configuration. Omit `--hooks` for MCP-only use. Open `ownmem ui` to inspect the per-turn audit. `ownmem demo` launches a separate console with synthetic data, and `ownmem recall --preview --prompt "…" --json` previews recall without recording hits or audit events.
+From a source installation, `ownmem demo --terminal` prints the handoff just once, and `ownmem demo` opens its audit receipt. Both use synthetic data and temporary SQLite storage, with no model API key required.
 
-The database lives at `~/.ownmem/ownmem.db`. Recalled content can be included in requests to the configured model provider. Published wheels will be attached to [GitHub Releases](https://github.com/annieannzzz/ownmem/releases).
+- **Share project memory across agents.** Retrieve decisions, progress, and pitfalls by category.
+- **Control what a chat can use.** Choose allowed categories, start with a blank context, or review staged writes.
+- **See what was recalled.** Inspect entries, sources, and context costs, or preview the next recall.
+
+## Quickstart
+
+1. **Install.** Use Python 3.10 or later. Download the `.whl` from the [latest release](https://github.com/annieannzzz/ownmem/releases/latest) and install it with `python -m pip install <wheel-file>`. From a source checkout, run `python -m pip install .`.
+2. **Connect a client.** Run `ownmem setup codex --hooks` or `ownmem setup claude --hooks`, merge the printed configuration, then restart the client. Omit `--hooks` for MCP-only use.
+3. **Try a handoff.** Run `ownmem project atlas --session <session-id>` for both chats. Ask the first agent to save its progress to OwnMem, then ask the second to read the handoff and continue. Open `ownmem ui` for session IDs and recall receipts.
+
+The database lives at `~/.ownmem/ownmem.db`. The core uses the Python standard library. Recalled content can enter the context sent to your configured model provider.
 
 The memory console groups entries by profile, preference, rule, decision, progress and handoff, workflow, reference, and uncategorized. Existing entries start as uncategorized. Agents can set `category` when saving a memory, or use `auto` to classify it locally. Use `ownmem categorize rule <memory-id>` or the bulk organizer to move entries, and `ownmem category-scope rule,decision,progress --session <id>` to scope automatic recall and model reads and writes for a chat.
 
@@ -115,7 +112,7 @@ ownmem ui                       # web audit console at 127.0.0.1:8787
 
 ## Privacy boundary (the honest version)
 
-- All data stays in a local SQLite file. No network calls, no telemetry, no accounts.
+- OwnMem stores its database locally in SQLite and has no telemetry or hosted account requirement.
 - The audit log records *what was read and written*; it is a ledger for you, not a sync mechanism.
 - `wipe` can erase everything from a given source, hard or soft.
 - OwnMem does **not** encrypt the database at rest. Anyone with access to your user account can read `~/.ownmem/ownmem.db`. If you need encryption, use full-disk encryption.

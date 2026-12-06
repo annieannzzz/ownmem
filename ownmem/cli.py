@@ -1422,7 +1422,7 @@ def cmd_category_scope(args) -> int:
 def cmd_demo(args) -> int:
     from .onboarding import demo
 
-    demo(args.port, open_browser=not args.no_browser)
+    demo(args.port, open_browser=not args.no_browser, terminal=args.terminal)
     return 0
 
 
@@ -1772,6 +1772,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("demo", help="用合成数据打开独立审计台")
     sp.add_argument("--port", type=int, default=8788)
     sp.add_argument("--no-browser", action="store_true")
+    sp.add_argument("--terminal", action="store_true", help="在终端模拟一次跨 Agent 交接并退出")
     sp.set_defaults(func=cmd_demo)
 
     return p

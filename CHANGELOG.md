@@ -4,6 +4,8 @@ All notable changes are documented here. Format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+- 首页增加跨 Agent 交接示例。`ownmem demo` 打开合成交接回执，`ownmem demo --terminal` 在终端显示交接上下文。
+
 ## [0.9.1] - 2026-12-06
 
 - 修复 Python 3.10 网关在复用上游连接时偶发返回 502。

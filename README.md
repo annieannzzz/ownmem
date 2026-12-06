@@ -1,34 +1,43 @@
 # OwnMem
 
-> **Own your memory.** 你的 agent 的记忆，归你看、归你管、归你抹去。
+> **换个 Agent，接着做。** 让 Claude Code、Codex 和其他 MCP 客户端共享一份本地项目记忆。换聊天时，下一位能查到定过什么、踩过什么坑、接下来做什么。
 
-[English README](README.en.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+[下载最新版](https://github.com/annieannzzz/ownmem/releases/latest) · [三步上手](#三步上手) · [English](README.en.md) · [更新日志](CHANGELOG.md)
 
-OwnMem 是给 AI agent 用的**记忆控制层**。它把「你的 agent 记住了什么」从黑箱变成一本可查的账：
+## 一次交接是什么样的？
 
-| 痛点 | 现状 | OwnMem |
-|------|------|--------|
-| **记忆偏见** | 旧画像自动注入，agent 拿不完整的你代表全部的你 | 白纸模式：本轮不注入任何历史记忆 |
-| **agent 不查记忆** | 记忆工具靠模型自觉调用，大多数时候没人查 | 自动召回：挂在 hook 上，记忆主动进场 |
-| **看不见、删不掉** | agent 背着你存了什么，无从得知 | 审计日志 + 会话回执：每次读写都有账 |
+| Claude Code 写下进度 | Codex 在新聊天接手 | 你在审计台核对 |
+| --- | --- | --- |
+| 迁移脚本已验证。上次漏测普通用户权限。 | 同一项目召回决策和踩坑，下一步用普通账号跑预发回归。 | 查看这轮读了哪三条记忆、来自哪个 Agent。 |
 
-零第三方运行时依赖，记忆库保存在本地。通过 MCP 读取或自动注入的内容会进入所连接模型的上下文。
+![合成交接示例。Codex 从 Claude Code 的会话沉淀读取发布进度、决策和踩坑记录](docs/screenshots/handoff.png)
+
+有 `uv` 的话，可以直接从当前源码跑一次交接。
+
+```bash
+uvx --from https://github.com/annieannzzz/ownmem/archive/refs/heads/main.zip ownmem demo --terminal
+```
+
+从源码安装后，也可以运行 `ownmem demo --terminal` 在终端看结果，或运行 `ownmem demo` 打开同一张审计回执。演示用合成数据和临时 SQLite 库，无需模型 API 密钥。
+
+- **按项目共享进度。** 决策、交接和踩坑记录支持按分类检索。
+- **选择这轮能用哪些记忆。** 可以限定分类、开白纸会话，或在待定区挑选要保存的内容。
+- **核对实际注入的内容。** 审计台显示条目、来源和字数，也可以只读预览下一轮。
 
 ## 三步上手
 
-1. 在仓库目录运行 `python -m pip install .`。发布版本的 wheel 会附在 [GitHub Releases](https://github.com/annieannzzz/ownmem/releases)。
-2. 运行 `ownmem setup codex --hooks` 或 `ownmem setup claude --hooks`，按命令输出合并配置并重开客户端。只需 MCP 工具时，省略 `--hooks`。
-3. 发一轮消息，在 `ownmem ui` 的「审计流水 → 逐轮召回」确认会话、模式和进入模型上下文的条目。
+1. **安装。** 需要 Python 3.10 或更高版本。从 [GitHub Releases](https://github.com/annieannzzz/ownmem/releases/latest) 下载 `.whl`，用 `python -m pip install <wheel文件名>` 安装。源码目录可运行 `python -m pip install .`。
+2. **连客户端。** 运行 `ownmem setup codex --hooks` 或 `ownmem setup claude --hooks`，按输出合并配置并重开客户端。只需 MCP 工具时，省略 `--hooks`。
+3. **试一次交接。** 用 `ownmem project atlas --session <会话ID>` 把两个会话都设为 `atlas`。在第一个 Agent 里说「把当前进度记到 OwnMem」，在第二个里说「先查 OwnMem 的交接记录，然后接着做」。会话 ID 和召回记录都可在 `ownmem ui` 里查看。
 
-想先体验可以运行 `ownmem demo`。演示使用合成数据和独立临时库，在 `127.0.0.1:8788` 打开审计台。平时可用 `ownmem recall --preview --session <ID> --prompt "…" --json` 查看同一会话会召回什么，预览只读取数据。
+OwnMem 使用本地 SQLite，零第三方运行时依赖。客户端读到的记忆可以进入你配置的模型上下文。
 
-<p align="center">
-  <img src="docs/screenshots/overview-light.png" alt="OwnMem 审计台 · 总览（浅色）" width="49%">
-  <img src="docs/screenshots/overview-dark.png" alt="OwnMem 审计台 · 总览（深色）" width="49%">
-</p>
-<p align="center">
-  <em>Web 审计台：总览（纸白 / 墨黑双主题）。左侧还有记忆仓库、审计流水、待定区、回收站与会话视图。</em>
-</p>
+<details>
+<summary>查看审计台总览</summary>
+
+![OwnMem 审计台总览](docs/screenshots/overview-light.png)
+
+</details>
 
 ---
 
