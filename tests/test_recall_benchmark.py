@@ -70,6 +70,8 @@ def main() -> None:
             stats, misses = run(aliases)
             print(f"{label} | 预算后命中 {stats['hits']}/{stats['positive']} · 错误注入 {stats['wrong']}/{len(cases)}"
                   f" · 平均 {(stats['chars']/len(cases)):.0f} 字 · 最大延迟 {max(stats['ms']):.1f} ms · 偏差 {misses}")
+            # 只查漏召回不够：召回变差成「乱塞无关记忆」时 misses 可能为空。
+            assert stats["wrong"] == 0, f"注入了不该出现的记忆：{stats['wrong']} 次"
             if aliases:
                 assert not misses, misses
 

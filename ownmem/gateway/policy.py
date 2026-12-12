@@ -27,7 +27,7 @@ class _SupersedeRollback(Exception):
         self.message = message
 
 
-def guarded_write(
+def _guarded_write(
     conn: sqlite3.Connection,
     content: str,
     *,
@@ -224,7 +224,7 @@ def guarded_write(
                 return {"ok": False, "blocked": False, "mode": mode, "id": "", "message": msg}
 
             if supersedes:
-                ok_link, note = store.link_supersede(supersedes, mem["id"])
+                ok_link, note = store.link_supersede(supersedes, mem["id"], agent=agent, session_id=session_id)
                 if not ok_link:
                     raise _SupersedeRollback(note)
                 msg = f"{msg}；{note}"
@@ -239,6 +239,43 @@ def guarded_write(
     label = categories.LABELS[category]
     return {"ok": True, "blocked": False, "mode": mode, "id": mem["id"], "category": category,
             "category_source": category_source, "message": f"{msg} 分类：{label}。"}
+
+
+def guarded_write(
+    conn: sqlite3.Connection,
+    content: str,
+    *,
+    session_id: str,
+    agent: str = "unknown",
+    importance: str = "normal",
+    tags: str = "",
+    source: str = "",
+    kind: str = "conclusion",
+    project: str = "",
+    supersedes: str = "",
+    force: bool = False,
+    stage_on_block: bool = True,
+    channel: str = "explicit",
+    dedup_visible: Callable[[dict], bool] | None = None,
+    evidence: str = "",
+    effective_on: str = "",
+    category: str = "",
+) -> dict:
+    """带闸门的写入（对外入口）。
+
+    整个「读模式 → 判定 → 暂存/写入」包在同一个写事务里：否则在判定与写入
+    之间，另一个进程（CLI / 审计台）把会话切到 incognito/ghost 也拦不住这次
+    写入——对「拦截是可查的账」的隐私工具，这是实质违约。BEGIN IMMEDIATE
+    与 set_mode 的写串行化，TOCTOU 窗口随之关闭。
+    """
+    with db.transaction(conn):
+        return _guarded_write(
+            conn, content, session_id=session_id, agent=agent, importance=importance,
+            tags=tags, source=source, kind=kind, project=project, supersedes=supersedes,
+            force=force, stage_on_block=stage_on_block, channel=channel,
+            dedup_visible=dedup_visible, evidence=evidence, effective_on=effective_on,
+            category=category,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +361,8 @@ def list_all_staged(conn: sqlite3.Connection) -> list[dict]:
 
     审计台原来逐会话调 list_staged（200 会话 = 200 次查询），
     这里改成对 settings 表一条 LIKE 查询拿全量，条目自带 session_id。
+    每条仍按 _load_staged 的同一套规则校验：settings 可被导入或外部改写，
+    一条坏 JSON 不该让整个待定区页面 500。
     """
     out: list[dict] = []
     rows = conn.execute(
@@ -332,13 +371,17 @@ def list_all_staged(conn: sqlite3.Connection) -> list[dict]:
     for row in rows:
         try:
             items = json.loads(row["value"])
-        except (json.JSONDecodeError, TypeError, KeyError):
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(items, list):
             continue
         sid = row["key"].split(":", 1)[1]
         for it in items:
-            it = dict(it)
-            it["session_id"] = sid
-            out.append(it)
+            if not isinstance(it, dict) or not isinstance(it.get("sid"), str):
+                continue
+            item = dict(it)
+            item["session_id"] = sid
+            out.append(item)
     return out
 
 
@@ -373,7 +416,7 @@ def promote(
             for sid in sids:
                 item = by_sid.get(sid)
                 if item:
-                    entries.append((item["content"], item))
+                    entries.append((item.get("content") or "", item))
 
         if not entries:
             return {"saved": 0, "kept": len(staged), "message": "没有选中任何内容，待定区保持不变。"}

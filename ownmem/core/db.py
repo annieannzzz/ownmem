@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import sqlite3
 import threading
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL DEFAULT '',
     hits        INTEGER NOT NULL DEFAULT 0,
-    status      TEXT NOT NULL DEFAULT 'active'   -- active | trashed
+    status      TEXT NOT NULL DEFAULT 'active'   -- active | archived | trashed
 );
 
 CREATE INDEX IF NOT EXISTS idx_mem_status  ON memories(status);
@@ -128,7 +129,8 @@ CREATE TABLE IF NOT EXISTS settings (
 # v3 → v4：会话视角（sessions.view）
 # v4 → v5：逐轮审计、待定条目关联、记忆来源和生效日期
 # v5 → v6：记忆用途分类、会话分类范围
-SCHEMA_VERSION = 6
+# v6 → v7：审计按 memory_id 的索引（治理/硬删除/沉淀重建都按它查）
+SCHEMA_VERSION = 7
 
 # 探测时要确认存在的表（主判据是 user_version，这只是兜底）
 _REQUIRED_TABLES = ("memories", "sessions", "audit_log", "settings", "session_digests")
@@ -143,6 +145,7 @@ CREATE INDEX IF NOT EXISTS idx_mem_super   ON memories(superseded_by);
 CREATE INDEX IF NOT EXISTS idx_digest_project ON session_digests(project, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_stage ON audit_log(session_id, staged_id) WHERE staged_id<>'';
 CREATE INDEX IF NOT EXISTS idx_audit_turn ON audit_log(session_id, event, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_memory ON audit_log(memory_id, event, session_id);
 """
 
 
@@ -250,6 +253,15 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
         if key not in _initialized:
             with _init_lock:
                 if key not in _initialized:
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if version > SCHEMA_VERSION:
+                        # 旧版程序打开新版库：绝不能把 user_version 写回去降级。
+                        # 迁移只保证「旧的升到新的」，反向没有保证，降级写会让
+                        # 新版下次启动时重跑迁移。
+                        raise RuntimeError(
+                            f"数据库结构版本 {version} 高于本程序支持的 {SCHEMA_VERSION}，"
+                            "请升级 OwnMem 后再打开（不会修改这库）。"
+                        )
                     if not _schema_ready(conn):
                         conn.executescript(SCHEMA)
                         with transaction(conn):
@@ -274,11 +286,22 @@ def transaction(conn: sqlite3.Connection):
     包起来之后一次 COMMIT 只刷一次，并发写也拿到原子性（待定区的
     读-改-写不再怕两个进程互相覆盖）。
 
-    可重入：已在一个事务里时直接参与外层事务，不再 BEGIN（SQLite 不允许
-    事务嵌套），提交/回滚由最外层负责。
+    可重入：已在一个事务里时用 SAVEPOINT 参与外层事务。SQLite 不允许事务
+    嵌套，但 savepoint 允许：内层失败只回滚内层，外层仍可继续或整体回滚。
+    （早期实现是直接 yield 不建 savepoint：内层异常被外层调用方捕获后，
+    内层已写的部分会随外层 COMMIT 一起提交，「要么全成要么全不成」不成立。）
     """
     if conn.in_transaction:
-        yield
+        name = f"ownmem_sp_{next(_sp_counter)}"
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            conn.execute(f"ROLLBACK TO {name}")
+            conn.execute(f"RELEASE {name}")
+            raise
+        else:
+            conn.execute(f"RELEASE {name}")
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -288,6 +311,9 @@ def transaction(conn: sqlite3.Connection):
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+
+
+_sp_counter = itertools.count(1)
 
 
 # ---------------------------------------------------------------------------

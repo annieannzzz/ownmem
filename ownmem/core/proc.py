@@ -168,6 +168,85 @@ def self_chain() -> str:
     return " <- ".join(chain(os.getpid()))
 
 
+# ---------------------------------------------------------------------------
+# 单实例锁（审计台与网关共用）
+# ---------------------------------------------------------------------------
+def pid_alive(pid: int) -> bool:
+    """这个 pid 还在跑吗（Windows 走 ctypes，Unix 走 os.kill(pid, 0)，零依赖）。"""
+    if pid <= 0:
+        return False
+    if not _IS_WINDOWS:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    try:
+        k = _kernel32()
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        handle = k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        code = wintypes.DWORD()
+        ok = k.GetExitCodeProcess(handle, ctypes.byref(code))
+        k.CloseHandle(handle)
+        # 259 = STILL_ACTIVE：拿到句柄不代表活着，得看退出码
+        return bool(ok) and code.value == 259
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def acquire_instance_lock(port: int, kind: str = "webui") -> str:
+    """抢「本端口只能有一个实例」的锁，拿到返回锁文件路径，拿不到返回空串。
+
+    为什么需要它：Windows 的 SO_REUSEADDR 允许两个进程绑定同一端口，
+    第二个既不报错也收不到连接——它静静挂着，用户以为服务起来了其实是死的。
+    双击两次启动器就会撞上（探测 HTTP 有窗口期，那时第一个还没开始应答）。
+
+    O_EXCL 创建是原子的：谁先创建谁赢。进程崩了会留锁，靠 pid 存活检测兜底。
+    """
+    from . import db
+
+    lock = db.home_dir() / f"{kind}-{port}.lock"
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return str(lock)
+    except FileExistsError:
+        pass
+    except OSError:
+        return ""
+    try:
+        pid = int((lock.read_text(encoding="utf-8") or "0").strip() or 0)
+    except (ValueError, OSError):
+        pid = 0
+    if pid and pid != os.getpid() and pid_alive(pid):
+        return ""  # 真有实例在跑，别起第二个
+    try:  # 陈旧锁（上一个进程没来得及删）：抢过来
+        lock.unlink()
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return str(lock)
+    except OSError:
+        return ""
+
+
+def release_instance_lock(lock_path: str) -> None:
+    if not lock_path:
+        return
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        pass
+
+
 def chat_host(agent: str) -> str:
     """Identity of a recognized chat host shared by its hook and MCP subprocesses."""
     names = {"claude-code": {"claude", "claude-code"}, "codex": {"codex", "codex-cli"}}.get(agent)

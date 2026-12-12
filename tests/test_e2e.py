@@ -41,7 +41,7 @@ PASS, FAIL = [], []
 
 def check(name: str, cond: bool, extra: str = "") -> None:
     (PASS if cond else FAIL).append(name)
-    mark = "✅" if cond else "❌"
+    mark = "OK" if cond else "FAIL"
     print(f"{mark} {name}" + (f"  → {extra}" if extra and not cond else ""))
 
 
@@ -185,7 +185,7 @@ def main() -> int:
     check("promote 只移除被点名的 sid", pr1["saved"] == 1 and len(left1) == 2,
           json.dumps(pr1, ensure_ascii=False))
     px = policy.stage(conn, s_st, "同文待定")
-    py_ = policy.stage(conn, s_st, "同文待定")
+    policy.stage(conn, s_st, "同文待定")
     pr2 = policy.promote(conn, s_st, sids=[px])
     left2 = policy.list_staged(conn, s_st)
     check("同文待定条目只删被选中的", pr2["saved"] == 1 and len(left2) == 3,

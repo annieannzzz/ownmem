@@ -742,7 +742,8 @@ const EV = {
   write_triage_stage:['闸门转待定','warn'], stage:['转入待定','warn'], stage_discard:['丢弃待定','block'],
   promote:['挑选保存','write'], supersede:['结论取代','write'], recur:['踩坑复发','warn'], kind_promote:['账本晋级','write'],
   delete:['删除记忆','block'], restore:['恢复记忆','write'], backup_restore:['备份恢复','write'], purge:['彻底删除','block'],
-  redacted:['审计脱敏','warn'], evict:['容量淘汰','warn'], wipe:['抹除来源','block'],
+  redacted:['审计脱敏','warn'], evict:['热库沉降','warn'], archive:['冷归档','warn'],
+  unarchive:['回温热库','write'], tidy:['自动整理','write'], wipe:['抹除来源','block'],
   mode:['模式切换',''], project:['项目切换',''], retag:['改归属','write'], session_end:['会话结束',''],
   digest:['会话沉淀',''], digest_inject:['上次进度注入','read'],
   answer_first:['先答后对',''], view:['视角切换',''], shutdown:['停止服务','warn']
@@ -751,7 +752,7 @@ const EV_ICON = {
   recall:'read', recall_blocked:'slash', proxy_inject:'read', write:'pen', write_blocked:'slash',
   write_triage_reject:'slash', write_triage_stage:'inbox', stage:'inbox', stage_discard:'trash', promote:'check',
   supersede:'rotate', recur:'alert', kind_promote:'arrow', delete:'trash', restore:'rotate', backup_restore:'rotate',
-  purge:'trash', redacted:'slash', evict:'trash', wipe:'alert', mode:'sliders', project:'flag', retag:'flag',
+  purge:'trash', redacted:'slash', evict:'inbox', archive:'inbox', unarchive:'rotate', tidy:'check', wipe:'alert', mode:'sliders', project:'flag', retag:'flag',
   session_end:'flag', digest:'file', digest_inject:'clock', answer_first:'read', view:'read', shutdown:'power'
 };
 /* 纯读事件：默认折叠——审计流水 93% 是这类噪音，混在一起就没人看得见真正发生的事 */
@@ -952,20 +953,24 @@ function renderStatement(o) {
     ' 次' + (today.b ? '、拦截 ' + today.b + ' 次' : '') + '。</span>');
 
   const asof = (o.now || '').slice(0, 16).replace('T', ' ');
+  const liveActive = (s.live_active != null ? s.live_active : s.active);
+  const pctLive = Math.min(100, Math.round((liveActive / Math.max(1, s.capacity || 1)) * 100));
+  const archivedN = s.archived || 0;
   $('#hero').innerHTML =
     '<div class="stmt-asof">AS OF ' + esc(asof) + ' · 本地时间</div>' +
     '<p class="stmt">' + parts.join('') + '</p>' +
     '<div class="figs">' +
-      fig(nf(s.active), '在册记忆', '容量 ' + nf(s.capacity) + ' · ' + pct + '%', '') +
+      fig(nf(liveActive), '热库有效', '容量 ' + nf(s.capacity) + ' · ' + pctLive + '%', '') +
       fig(nf(always), '常驻在场', '每次会话强制注入', 'hot') +
+      fig(nf(archivedN), '冷归档', '不占热库 · 随时可查', '') +
       fig(String(stagedN), '待定区', stagedN ? '等你裁决' : '干净的', stagedN ? 'hot' : '') +
-      fig(nf(s.trashed), '回收站', '还能捞回来', '') +
+      fig(nf(s.trashed), '回收站', '仅手动删除 · 可捞回', '') +
     '</div>' +
     '<div class="meter">' +
-      '<i style="width:' + pct + '%"></i>' +
+      '<i style="width:' + pctLive + '%"></i>' +
       [10,20,30,40,50,60,70,80,90].map(p => '<b style="left:' + p + '%"></b>').join('') +
     '</div>' +
-    '<div class="meter-cap"><span>0</span><span>' + pct + '% 的容量已用</span><span>' + nf(s.capacity) + '</span></div>';
+    '<div class="meter-cap"><span>0</span><span>' + pctLive + '% 的热库容量已用（含历史链共 ' + nf(s.active) + ' 条）</span><span>' + nf(s.capacity) + '</span></div>';
 }
 function fig(n, k, d, cls) {
   return '<div class="fig"><div class="n' + (cls ? ' ' + cls : '') + '">' + n + '</div>' +
@@ -1019,7 +1024,7 @@ function renderFoot(o) {
   $('#side-foot').innerHTML =
     '<div class="live"><i></i>本地服务 · v' + esc(o.version) + '</div>' +
     '<div class="path" title="' + esc(o.stats.home) + '">' + esc(o.stats.home) + '</div>' +
-    '<div class="keys"><span><kbd>/</kbd>搜索</span><span><kbd>1</kbd>–<kbd>6</kbd>切换</span></div>';
+    '<div class="keys"><span><kbd>/</kbd>搜索</span><span><kbd>1</kbd>–<kbd>7</kbd>切换</span></div>';
 }
 
 async function loadModes() {
@@ -1219,7 +1224,9 @@ function renderEventOptions() {
   $('#audit-event').innerHTML = opts.map(([v, l]) =>
     '<option value="' + v + '">' + l + '</option>').join('');
 }
+let auditLoad = 0;
 async function loadAudit(append) {
+  const version = ++auditLoad;
   const a = state.audit;
   if (!append) loadRecallTurns(a.session);
   if (!append) a.offset = 0;
@@ -1231,6 +1238,7 @@ async function loadAudit(append) {
   if (!append) box.innerHTML = empty('读取中', '');
   try {
     const d = await api('/api/audit?' + p.toString());
+    if (version !== auditLoad) return;  // 旧响应不能覆盖新筛选结果
     const items = d.items || [];
     a.total = d.total || 0;
     if (append) a.items = a.items.concat(items); else a.items = items;
@@ -1258,15 +1266,15 @@ function recallItems(items, skipped) {
     return '<div class="bar" style="margin:3px 0">' + button +
       '<span class="note">' + esc(recallReasons[item.reason] || item.reason || '') +
       (item.category ? ' · ' + esc(categoryLabels[item.category] || item.category) : '') +
-      (item.source ? ' · ' + esc(item.source) : '') + (item.chars != null ? ' · ' + nf(item.chars) + ' 字' : '') +
+      (item.source ? ' · ' + esc(item.source) : '') + (item.chars != null ? ' · ' + esc(nf(item.chars)) + ' 字' : '') +
       (item.score != null ? ' · 相关分 ' + esc(item.score) : '') + '</span></div>';
   }).join('') || (skipped ? '' : '<p class="note">无记忆条目</p>');
 }
 function recallBudget(budget) {
   if (!budget || budget.total_chars == null) return '';
-  return '<p class="note">总计 ' + nf(budget.total_chars) + ' 字 · 相关 ' + nf(budget.used + (budget.related_header_chars || 0)) +
-    ' / ' + nf(budget.related_available) + ' · 场景规则 ' + nf(budget.always_used) + ' / ' + nf(budget.always_budget) +
-    ' · 无条件规则 ' + nf(budget.mandatory_chars) + (budget.overflow ? ' · 超额 ' + nf(budget.overflow) + ' 字' : '') + '</p>';
+  return '<p class="note">总计 ' + esc(nf(budget.total_chars)) + ' 字 · 相关 ' + esc(nf(budget.used + (budget.related_header_chars || 0))) +
+    ' / ' + esc(nf(budget.related_available)) + ' · 场景规则 ' + esc(nf(budget.always_used)) + ' / ' + esc(nf(budget.always_budget)) +
+    ' · 无条件规则 ' + esc(nf(budget.mandatory_chars)) + (budget.overflow ? ' · 超额 ' + esc(nf(budget.overflow)) + ' 字' : '') + '</p>';
 }
 async function loadRecallTurns(session) {
   const version = ++recallLoad;
@@ -2011,6 +2019,13 @@ window.addEventListener('hashchange', route);
   $('#staged-category').innerHTML = categoryOptions('', '沿用原分类');
   await loadOverview().catch(e => toast(e.message, 'err'));
   route();
+  // 深链（README 承诺的 ?view=audit&theme=dark / ?view=memories&memory=m_xxx）：
+  // 主题在 <head> 里已处理，这里补视图与记忆抽屉。
+  const deep = new URLSearchParams(location.search);
+  const deepView = deep.get('view');
+  const deepMem = deep.get('memory');
+  if (deepView && VIEWS.some(v => v.id === deepView)) showView(deepView);
+  if (deepMem) openMemory(deepMem, true);
 })();
 </script>
 </body>

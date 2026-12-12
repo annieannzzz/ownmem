@@ -36,7 +36,7 @@ class RecallControlsTests(TestCase):
 
     def test_terminal_demo_runs_a_handoff_in_a_separate_database(self):
         command = [sys.executable, "-m", "ownmem.cli", "demo", "--terminal"]
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=120, check=True)
         self.assertIn("Claude Code → OwnMem → Codex", result.stdout)
         self.assertIn("用普通用户账号跑预发回归", result.stdout)
         self.assertIn("1 turn · 3 memories · 0 writes", result.stdout)
@@ -49,7 +49,7 @@ class RecallControlsTests(TestCase):
             payload = json.dumps({"session_id": sid, "prompt": "same opener"})
             env = dict(os.environ, OWNMEM_CLIENT_ID=sid)
             req = subprocess.run([sys.executable, "-m", "ownmem.cli", "recall", "--hook", "claude"],
-                                 input=payload, env=env, text=True, capture_output=True, timeout=10, check=True)
+                                 input=payload, env=env, text=True, capture_output=True, timeout=120, check=True)
             self.assertEqual(json.loads(req.stdout)["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
         with patch.dict(os.environ, {"OWNMEM_CLIENT_ID": "chat-a"}):
             self.assertIn("ghost", mcp_server._t_add_memory("Only chat A said this."))

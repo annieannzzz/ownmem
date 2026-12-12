@@ -32,7 +32,7 @@ PORT = 0
 
 def check(name: str, cond: bool, extra: str = "") -> None:
     (PASS if cond else FAIL).append(name)
-    print(("✅ " if cond else "❌ ") + name + (f"  → {extra}" if extra and not cond else ""))
+    print(("OK " if cond else "FAIL ") + name + (f"  → {extra}" if extra and not cond else ""))
 
 
 def req(method: str, path: str, headers: dict | None = None):

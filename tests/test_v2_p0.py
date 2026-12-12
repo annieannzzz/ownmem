@@ -34,10 +34,10 @@ PASS, FAIL = [], []
 def check(name: str, ok: bool, detail: str = "") -> None:
     if ok:
         PASS.append(name)
-        print(f"✅ {name}")
+        print(f"OK {name}")
     else:
         FAIL.append(f"{name}｜{detail}")
-        print(f"❌ {name}｜{detail}")
+        print(f"FAIL {name}｜{detail}")
 
 
 def make_v1_db(path: Path) -> None:

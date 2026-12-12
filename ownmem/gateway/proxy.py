@@ -48,13 +48,12 @@ import argparse
 import http.client
 import json
 import os
-import sqlite3
 import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ..core import audit, db, sessions
+from ..core import audit, db, proc, sessions
 from .recall import recall_context
 
 # 逐跳到跳的头部，不能透传
@@ -66,6 +65,16 @@ _SESSION_HEADER = "X-OwnMem-Session"
 
 DEFAULT_PORT = 8790
 UPSTREAM_TIMEOUT = 600  # 流式响应可能很久
+# 请求体上限：网关对 127.0.0.1 开放，任意网页都能用免预检的简单请求 POST 进来，
+# 不设上限就是一条 OOM 路径（正常 LLM 请求远小于这个数）。
+try:
+    MAX_BODY_BYTES = int(os.environ.get("OWNMEM_GATEWAY_MAX_BODY", str(64 * 1024 * 1024)))
+except ValueError:
+    MAX_BODY_BYTES = 64 * 1024 * 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
 
 # 复用连接出错时可以安全换新连接重发的情形（都是「旧连接被上游关了」）
 _RETRYABLE = (
@@ -238,6 +247,9 @@ def inject_context(
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "OwnMemGateway/0.1"
+    # 空闲 keep-alive 连接的超时：没有它，线程会永远阻塞在 readline 上，
+    # 停机时 server_close() 要 join 这些线程，进程就退不出去。
+    timeout = 60
 
     # 默认的日志会刷屏，改写精简版
     def log_message(self, fmt, *args):  # noqa: A003
@@ -255,7 +267,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_response(403)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            # 早退前没读请求体：不关连接的话，残留的 body 会被当成下一段
+            # keep-alive 请求行来解析。宁可让客户端重连。
+            self.send_header("Connection", "close")
             self.end_headers()
+            self.close_connection = True
             self.wfile.write(body)
             return False
         return True
@@ -277,6 +293,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
+            total = 0
             while True:
                 line = self.rfile.readline(65536).strip()
                 if not line:
@@ -291,11 +308,33 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
+                if size < 0 or total + size > MAX_BODY_BYTES:
+                    raise _BodyTooLarge()
                 chunks.append(self.rfile.read(size))
+                total += size
                 self.rfile.read(2)  # chunk 末尾的 CRLF
             return b"".join(chunks)
         length = self._declared_length()
-        return self.rfile.read(length) if length else b""
+        if length <= 0:
+            return b""
+        if length > MAX_BODY_BYTES:
+            raise _BodyTooLarge()
+        return self.rfile.read(length)
+
+    def _read_body_413(self) -> bytes | None:
+        """读请求体；超限时回 413 并返回 None（调用方直接结束本轮）。"""
+        try:
+            return self._read_body()
+        except _BodyTooLarge:
+            body = b'{"error": "request body too large"}'
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(body)
+            return None
 
     def _session_id(self, payload: dict) -> str:
         sid = (self.headers.get(_SESSION_HEADER) or os.environ.get("OWNMEM_SESSION", "")).strip()
@@ -342,7 +381,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(UPSTREAM)
         headers = {
             k: v for k, v in self.headers.items()
-            if k.lower() not in _HOP_HEADERS and k.lower() != _SESSION_HEADER.lower()
+            if k.lower() not in _HOP_HEADERS
+            and k.lower() not in ("content-length", _SESSION_HEADER.lower())
         }
         if body is not None:
             headers["Content-Length"] = str(len(body))
@@ -446,7 +486,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if not self._guard():
             return
-        raw = self._read_body()
+        raw = self._read_body_413()
+        if raw is None:
+            return
         path = self.path.split("?")[0]
         is_anthropic = path.endswith("/messages")
         is_chat = (
@@ -517,7 +559,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._pass("GET", None)
 
     def _pass_with_body(self, method: str) -> None:
-        raw = self._read_body()
+        raw = self._read_body_413()
+        if raw is None:
+            return
         self._pass(method, raw or None)
 
     def do_PUT(self):  # noqa: N802
@@ -569,7 +613,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 
 class GatewayServer(ThreadingHTTPServer):
-    daemon_threads = False
+    # 网关是无跨请求状态的转发器：停机时不必等空闲 keep-alive 线程。
+    # （审计台相反——那里 daemon_threads=False 是为了不硬杀正在写库的线程。）
+    daemon_threads = True
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -595,20 +641,32 @@ def serve(port: int = DEFAULT_PORT, upstream: str = "", *, agent: str = "",
     PREFIX = prefix or ""
     OWNMEM_DB = db_path or ""
 
-    httpd = GatewayServer(("127.0.0.1", port), GatewayHandler)
-    hint = f"http://127.0.0.1:{port}{PREFIX}"
-    print(f"OwnMem 模型网关已启动")
-    print(f"  agent    : {AGENT}")
-    print(f"  上游     : {UPSTREAM}")
-    print(f"  harness 配置 base_url → {hint}")
-    print(f"  记忆库   : {db_path or db.db_path()}")
-    print("  Ctrl+C 停止")
+    httpd = None
+    lock_path = proc.acquire_instance_lock(port, "gateway")
+    if not lock_path:
+        # Windows 的 SO_REUSEADDR 允许重复绑定：不抢锁的话第二个网关
+        # 会「绑定成功但收不到连接」，既不报错也不工作。
+        raise SystemExit(f"端口 {port} 上已有网关实例在运行（或锁未释放），不重复启动。")
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\n已停止")
+        try:
+            httpd = GatewayServer(("127.0.0.1", port), GatewayHandler)
+        except OSError:
+            raise SystemExit(f"端口 {port} 被占用，换个端口：ownmem gateway --port 8791")
+        hint = f"http://127.0.0.1:{port}{PREFIX}"
+        print("OwnMem 模型网关已启动")
+        print(f"  agent    : {AGENT}")
+        print(f"  上游     : {UPSTREAM}")
+        print(f"  harness 配置 base_url → {hint}")
+        print(f"  记忆库   : {db_path or db.db_path()}")
+        print("  Ctrl+C 停止")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\n已停止")
+        finally:
+            httpd.server_close()
     finally:
-        httpd.server_close()
+        proc.release_instance_lock(lock_path)
 
 
 def main(argv: list[str] | None = None) -> int:

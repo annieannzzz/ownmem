@@ -20,7 +20,7 @@ jobs:
         # 项目明显 Windows 优先（GBK 管道、cmd/vbs 启动器、CRLF 约定），
         # 没有 Windows 矩阵等于最常用平台零覆盖
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +30,11 @@ jobs:
 
       - name: Compile
         run: python -m compileall -q ownmem
+
+      - name: Lint
+        run: |
+          pip install ruff
+          ruff check ownmem tests scripts
 
       # 入口点与打包此前从未被 CI 验证过（只跑测试脚本不装包）
       - name: Install & entry-point smoke

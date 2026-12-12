@@ -18,7 +18,8 @@ jobs:
           python-version: '3.12'
       - name: Build and verify distributions
         run: |
-          python -m pip install build twine
+          python -m pip install build twine ruff
+          ruff check ownmem tests scripts
           python -m build
           python -m twine check dist/*
           python -m venv "$RUNNER_TEMP/ownmem-smoke"

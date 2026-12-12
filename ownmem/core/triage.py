@@ -67,10 +67,6 @@ def triage(content: str) -> tuple[str, str]:
     text = (content or "").strip()
     if not text:
         return REJECT, "空内容"
-    if len(text) < MIN_LEN:
-        # 过短不等于没价值（"周五交报告" 只有 5 个字但确实要做），
-        # 所以这里不急着丢弃，交给下面的形态判断；真没内容的会被实体词检查挡掉。
-        pass
 
     low = text.lower()
     if _CHITCHAT_RE.match(low):

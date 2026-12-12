@@ -12,10 +12,9 @@ import os
 import sqlite3
 from datetime import datetime
 
-from . import db
-
 EVENT_LABELS = {
     "recall": "召回注入",
+    "search": "检索记忆",
     "recall_turn": "逐轮召回",
     "recall_empty": "本轮无记忆注入",
     "mcp_read": "MCP 读取记忆",
@@ -39,7 +38,10 @@ EVENT_LABELS = {
     "backup_restore": "备份恢复",
     "purge": "彻底删除",
     "redacted": "审计脱敏",
-    "evict": "容量淘汰",
+    "evict": "热库沉降",
+    "archive": "冷归档",
+    "unarchive": "回温热库",
+    "tidy": "自动整理",
     "wipe": "抹除来源",
     "mode": "模式切换",
     "view": "视角切换",

@@ -22,7 +22,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
-from .core import audit, backup, categories, db, dedup, digest as digest_mod, proc, sessions
+from .core import audit, backup, categories, db, dedup, digest as digest_mod, housekeep, proc, sessions
 from .core.store import KIND_LABELS, MemoryStore
 from .gateway import policy, status as gateway_status
 from .gateway.recall import recall_context
@@ -70,6 +70,12 @@ def _offset_qs(qs: dict, key: str = "offset") -> int:
 
 
 ACTIVITY_DAYS = 14
+# 导入上限：导出是全量账本（含审计流水），库用久后会远超 20MB。
+# 不跟着放宽的话，用户刚导出的备份反而导不回来。可用环境变量调整。
+try:
+    MAX_IMPORT_BYTES = int(os.environ.get("OWNMEM_UI_IMPORT_MAX", str(64 * 1024 * 1024)))
+except ValueError:
+    MAX_IMPORT_BYTES = 64 * 1024 * 1024
 _WRITE_EVENTS = ("write", "promote", "supersede", "recur", "kind_promote")
 _BLOCK_EVENTS = (
     "write_blocked", "recall_blocked", "write_triage_reject", "write_triage_stage",
@@ -87,9 +93,10 @@ def _activity(conn, days: int = ACTIVITY_DAYS) -> list[dict]:
         "SELECT substr(ts,1,10) d, COUNT(*) n,"
         " SUM(CASE WHEN event IN (%s) THEN 1 ELSE 0 END) w,"
         " SUM(CASE WHEN event IN (%s) THEN 1 ELSE 0 END) b"
-        " FROM audit_log GROUP BY d"
+        " FROM audit_log WHERE substr(ts,1,10) >= ? GROUP BY d"
         % (",".join("?" * len(_WRITE_EVENTS)), ",".join("?" * len(_BLOCK_EVENTS))),
-        (*_WRITE_EVENTS, *_BLOCK_EVENTS),
+        (*_WRITE_EVENTS, *_BLOCK_EVENTS,
+         (datetime.date.today() - datetime.timedelta(days=days + 1)).isoformat()),
     ).fetchall()
     by_day = {r["d"]: r for r in rows}
     today = datetime.date.today()
@@ -299,6 +306,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             elif path == "/api/trash":
                 self._json({"items": store.list_trash(limit=_int_qs(qs, "limit", 200))})
+            elif path == "/api/archived":
+                project = qs.get("project", [""])[0].strip()
+                category = qs.get("category", [""])[0].strip()
+                if category and category not in categories.LABELS:
+                    self._json({"error": "未知记忆分类"}, 400)
+                    return
+                limit = _int_qs(qs, "limit", 100)
+                offset = _offset_qs(qs)
+                total = store.count_archived(project=project, category=category)
+                self._json({
+                    "items": store.list_archived(limit=limit, offset=offset, project=project, category=category),
+                    "total": total,
+                    "offset": offset,
+                    "has_more": offset + limit < total,
+                })
+            elif path == "/api/housekeep":
+                days = _int_qs(qs, "days", 30, cap=3650)
+                min_chars = _int_qs(qs, "min_chars", 900, cap=20000)
+                project = qs.get("project", [""])[0].strip()
+                self._json(housekeep.report(conn, days=days, min_chars=min_chars, project=project))
             elif path == "/api/staged":
                 # 一次查询拿全量（原来逐会话查询，200 会话 = 200 次 SQL）
                 self._json({"items": policy.list_all_staged(conn)})
@@ -466,6 +493,21 @@ class Handler(BaseHTTPRequestHandler):
                     if ok:
                         audit.log(conn, "restore", agent="webui", memory_id=mid)
                 self._json({"ok": ok, "message": msg})
+            elif parsed.path == "/api/memory/archive":
+                mid = qs.get("id", [""])[0]
+                reason = qs.get("reason", [""])[0]
+                ok, msg = store.archive(mid, agent="webui", reason=reason)
+                self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+            elif parsed.path == "/api/memory/unarchive":
+                mid = qs.get("id", [""])[0]
+                ok, msg = store.unarchive(mid, agent="webui")
+                self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+            elif parsed.path == "/api/tidy":
+                days = _int_qs(qs, "days", 30, cap=3650)
+                apply_now = qs.get("apply", ["0"])[0] in ("1", "true", "yes")
+                project = qs.get("project", [""])[0].strip()
+                res = housekeep.tidy(conn, days=days, dry_run=not apply_now, agent="webui", project=project)
+                self._json({"ok": True, **res})
             elif parsed.path == "/api/memory/purge":
                 mid = qs.get("id", [""])[0]
                 ok, msg = store.purge(mid, agent="webui")
@@ -504,11 +546,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not old_id or not new_id:
                     self._json({"ok": False, "message": "缺少 old_id 或 new_id"}, 400)
                     return
-                ok, msg = store.link_supersede(old_id, new_id)
+                ok, msg = store.link_supersede(old_id, new_id, agent="webui")
                 self._json({"ok": ok, "message": msg}, 200 if ok else 400)
             elif parsed.path == "/api/import":
                 try:
-                    body = self._read_json_body(max_bytes=20 * 1024 * 1024)
+                    body = self._read_json_body(max_bytes=MAX_IMPORT_BYTES)
                 except (ValueError, UnicodeDecodeError) as exc:
                     self._json({"ok": False, "message": f"备份读取失败：{exc}"}, 400)
                     return
@@ -549,88 +591,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 
-def _pid_alive(pid: int) -> bool:
-    """这个 pid 还在跑吗（Windows 走 ctypes，Unix 走 os.kill(pid, 0)，零依赖）。"""
-    if pid <= 0:
-        return False
-    if sys.platform != "win32":
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k.OpenProcess.restype = wintypes.HANDLE
-        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        k.GetExitCodeProcess.restype = wintypes.BOOL
-        k.CloseHandle.argtypes = [wintypes.HANDLE]
-        k.CloseHandle.restype = wintypes.BOOL
-
-        handle = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return False
-        code = wintypes.DWORD()
-        ok = k.GetExitCodeProcess(handle, ctypes.byref(code))
-        k.CloseHandle(handle)
-        # 259 = STILL_ACTIVE：拿到句柄不代表活着，得看退出码
-        return bool(ok) and code.value == 259
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _acquire_instance_lock(port: int) -> str:
-    """抢「本端口只能有一个实例」的锁，拿到返回锁文件路径，拿不到返回空串。
-
-    为什么需要它：Windows 的 SO_REUSEADDR 允许两个进程绑定同一端口，
-    第二个既不报错也收不到连接——它静静挂着，用户以为服务起来了其实是死的。
-    双击两次启动器就会撞上（探测 HTTP 有窗口期，那时第一个还没开始应答）。
-
-    O_EXCL 创建是原子的：谁先创建谁赢。进程崩了会留锁，靠 pid 存活检测兜底。
-    """
-    lock = db.home_dir() / f"webui-{port}.lock"
-    try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        return str(lock)
-    except FileExistsError:
-        pass
-    except OSError:
-        return ""
-    try:
-        pid = int((lock.read_text(encoding="utf-8") or "0").strip() or 0)
-    except (ValueError, OSError):
-        pid = 0
-    if pid and pid != os.getpid() and _pid_alive(pid):
-        return ""  # 真有实例在跑，别起第二个
-    try:  # 陈旧锁（上一个进程没来得及删）：抢过来
-        lock.unlink()
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        return str(lock)
-    except OSError:
-        return ""
-
-
-def _release_instance_lock(lock_path: str) -> None:
-    if not lock_path:
-        return
-    try:
-        os.unlink(lock_path)
-    except OSError:
-        pass
-
-
 def serve(port: int = 8787, open_browser: bool = True, *, start_page: str = "", reuse_existing: bool = True) -> None:
     url = f"http://127.0.0.1:{port}/"
     # Windows 上 SO_REUSEADDR 允许重复绑定同一端口（第二个实例收不到连接），
@@ -646,7 +606,7 @@ def serve(port: int = 8787, open_browser: bool = True, *, start_page: str = "", 
     except OSError:
         pass
     # 探测之外再加一道锁：挡住「两个进程同时启动、那时谁都还没开始应答」的窗口
-    lock_path = _acquire_instance_lock(port)
+    lock_path = proc.acquire_instance_lock(port, "webui")
     if not lock_path:
         if not reuse_existing:
             raise SystemExit(f"端口 {port} 已在使用。请用 ownmem demo --port 指定空闲端口。")
@@ -657,7 +617,7 @@ def serve(port: int = 8787, open_browser: bool = True, *, start_page: str = "", 
     try:
         httpd = QuietServer(("127.0.0.1", port), Handler)
     except OSError:
-        _release_instance_lock(lock_path)
+        proc.release_instance_lock(lock_path)
         if not reuse_existing:
             raise SystemExit(f"端口 {port} 已在使用。请用 ownmem demo --port 指定空闲端口。")
         print(f"端口 {port} 被其它程序占用，换个端口：ownmem ui --port 8788")
@@ -686,7 +646,7 @@ def serve(port: int = 8787, open_browser: bool = True, *, start_page: str = "", 
         pass
     finally:
         httpd.server_close()
-        _release_instance_lock(lock_path)
+        proc.release_instance_lock(lock_path)
 
 
 if __name__ == "__main__":

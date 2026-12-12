@@ -95,19 +95,6 @@ def _doc_tokens(mem: dict) -> list[str]:
     return tokenize(mem.get("content", "") + " " + " ".join(tags))
 
 
-def prepare(items: list[dict]) -> tuple[int, dict[str, int], float]:
-    """语料统计：N 文档数、df 词频、avgdl 平均文档长度。"""
-    n = max(len(items), 1)
-    df: dict[str, int] = {}
-    total_len = 0
-    for m in items:
-        toks = _doc_tokens(m)
-        total_len += max(len(toks), 1)
-        for t in set(toks):
-            df[t] = df.get(t, 0) + 1
-    return n, df, max(total_len / n, 1.0)
-
-
 # 语料缓存：长驻进程（MCP server / 网关 / 审计台）里，库没变就不必每次
 # 请求都把全库重新分词两遍（prepare 一遍、score 逐条又一遍）。
 # 指纹取 (id, updated_at, 内容hash, tags hash)：编辑、直接改库都能失效。

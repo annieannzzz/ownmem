@@ -62,15 +62,15 @@ Windows 上如果 `ownmem` 不在 PATH，用模块方式：
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ownmem session-end" }
+        ]
+      }
     ]
-  },
-  "SessionEnd": [
-    {
-      "hooks": [
-        { "type": "command", "command": "ownmem session-end" }
-      ]
-    }
-  ]
+  }
 }
 ```
 
@@ -141,9 +141,9 @@ ownmem ui              # 审计台（看 agent 到底记了什么）
 3. Claude Code 里用 `/hooks` 看 hook 是否被加载
 
 **MCP 工具连不上**
-1. `ownmem mcp` 手动运行，应打印 `ready: ownmem 0.1.0，工具 13 个（stdio）`（在 stderr）
+1. `ownmem mcp` 手动运行，应打印 `ready: ownmem <版本>，工具 <数量> 个（stdio）`（在 stderr）
 2. 确认 `command` 路径正确（Windows 建议写绝对路径）
-3. 若你同时使用其他基于 `mcp 2.0.0` 的 server，本机可能遇到 pydantic ≥2.9 冲突——OwnMem 自身已绕过（见 `ownmem/compat.py`）
+3. 若你同时使用其他基于 `mcp 2.0.0` 的 server，本机可能遇到 pydantic ≥2.9 冲突——OwnMem 不依赖官方 mcp 包，自带零依赖的 MCP stdio 实现，不受此冲突影响
 
 **记忆没有注入**
 1. `ownmem status` 看是否处于 `blank`/`ghost`（审计台设的默认模式对所有新会话生效）

@@ -38,7 +38,7 @@ PASS, FAIL = [], []
 
 def check(name: str, cond: bool, extra: str = "") -> None:
     (PASS if cond else FAIL).append(name)
-    mark = "✅" if cond else "❌"
+    mark = "OK" if cond else "FAIL"
     print(f"{mark} {name}" + (f"  → {extra}" if extra and not cond else ""))
 
 
@@ -145,22 +145,24 @@ def main() -> int:
           json.dumps(res_blank, ensure_ascii=False)[:160])
     sessions.set_mode(conn, sid, "normal")
 
-    # 9. 容量淘汰不能动常驻记忆
+    # 9. 容量沉降不能动常驻记忆（且超限沉降进冷归档 archived，不再进回收站）
     always_ids = {m["id"] for m in store.pinned()}
-    from ownmem.core.store import MAX_MEMORIES
-    filler = 0
-    while filler <= MAX_MEMORIES + 20:
-        active = conn.execute(
-            "SELECT COUNT(*) c FROM memories WHERE status='active'").fetchone()["c"]
-        if active > MAX_MEMORIES:
-            break
-        store.add(f"填充记忆第 {filler} 号，用于把容量顶到上限触发淘汰路径",
-                  importance="low", agent="test", session_id=sid, skip_dedup=True)
-        filler += 1
-    check("确实触发了容量淘汰路径",
-          conn.execute("SELECT COUNT(*) c FROM memories WHERE status='trashed'").fetchone()["c"] > 0)
+    from ownmem.core import store as store_mod
+    old_cap = store_mod.MAX_MEMORIES
+    base_live = conn.execute(
+        "SELECT COUNT(*) c FROM memories WHERE status='active' AND superseded_by=''"
+    ).fetchone()["c"]
+    store_mod.MAX_MEMORIES = base_live + 15
+    try:
+        for filler in range(25):
+            store.add(f"填充记忆第 {filler} 号，用于把容量顶到上限触发冷沉降路径",
+                      importance="low", agent="test", session_id=sid, skip_dedup=True)
+    finally:
+        store_mod.MAX_MEMORIES = old_cap
+    check("确实触发了容量冷沉降路径",
+          conn.execute("SELECT COUNT(*) c FROM memories WHERE status='archived'").fetchone()["c"] > 0)
     still_pin = {m["id"] for m in store.pinned()}
-    check("容量淘汰后常驻记忆一条未丢", always_ids <= still_pin,
+    check("容量沉降后常驻记忆一条未丢", always_ids <= still_pin,
           f"丢 {always_ids - still_pin}")
 
     # 10. always 档在 rank() 里确实拿到置顶分

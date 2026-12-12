@@ -121,6 +121,7 @@ def touch_session(
                 "id": session_id,
                 "agent": agent or "unknown",
                 "mode": normalize_mode(db.get_setting(conn, "default_mode", "normal")),
+                "view": "normal",
                 "project": db.get_setting(conn, "default_project", ""),
                 "categories": "",
                 "started_at": audit.now(),

@@ -33,10 +33,10 @@ PASS, FAIL = [], []
 def check(name: str, ok: bool, detail: str = "") -> None:
     if ok:
         PASS.append(name)
-        print(f"✅ {name}")
+        print(f"OK {name}")
     else:
         FAIL.append(f"{name}｜{detail}")
-        print(f"❌ {name}｜{detail}")
+        print(f"FAIL {name}｜{detail}")
 
 
 
@@ -125,8 +125,8 @@ def main() -> int:
     # 准备三本账各一条 + 一条 always 常驻 + 一个沉淀
     r_con = w("结论：推文发布窗口定在周三上午", "claude", kind="conclusion", importance="high")
     r_pro = w("过程：当时对比了三个时段的数据才定的窗口", "claude", kind="process")
-    r_pit = w("踩坑：短视频封面用纯文字截图会被判低质不给推荐", "claude", kind="pitfall", importance="high")
-    r_alw = w("常驻：涉及凭据的操作一律走审批，不代用户执行", "user", kind="conclusion", importance="always", project="")
+    w("踩坑：短视频封面用纯文字截图会被判低质不给推荐", "claude", kind="pitfall", importance="high")
+    w("常驻：涉及凭据的操作一律走审批，不代用户执行", "user", kind="conclusion", importance="always", project="")
     r_pit2 = w("踩坑：短视频封面用纯文字截图会被判低质不给推荐流量，要配实拍图", "codex", kind="pitfall", importance="high")
 
     # 沉淀一条（含结论）用于验证盲审屏蔽

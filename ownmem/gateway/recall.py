@@ -19,20 +19,28 @@ from ..core.text import _STOP_CHARS, tokenize
 from ..core.search import ALWAYS_PIN_SCORE, is_stale
 from .read_policy import ReadScope, log_reads
 
+def _env_int(name: str, default: int) -> int:
+    """环境变量里的整数：手滑写成 abc 时回落默认，别让 import 直接崩掉整个网关/hook。"""
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 # 默认注入预算：条数上限 + 字符上限（防止上下文被记忆挤爆）
 DEFAULT_LIMIT = 6
-DEFAULT_CHAR_BUDGET = int(os.environ.get("OWNMEM_RECALL_BUDGET", "2400"))
+DEFAULT_CHAR_BUDGET = _env_int("OWNMEM_RECALL_BUDGET", 2400)
 
 # 常驻层预算：always 档走独立额度，不与检索竞争。
 # 否则「常驻规则越多 → 检索越饿」会形成新的失效：红线保住了，话题记忆全没了。
-DEFAULT_ALWAYS_BUDGET = int(os.environ.get("OWNMEM_ALWAYS_BUDGET", "2800"))
+DEFAULT_ALWAYS_BUDGET = _env_int("OWNMEM_ALWAYS_BUDGET", 2800)
 
 # 相关记忆的注入截断长度：0 = 完整注入（默认）。
 # 为什么默认完整：记忆是定下来的结论与决策，关键半句常在尾部，剪到 200 字
 # 等于让模型对着残缺稿做判断。预算按实际注入长度扣账，装不下就少装几条，
 # 但每条都是完整的。想要旧版「多而短」的预览风格，设 OWNMEM_RECALL_PREVIEW=200
 # 或 settings 里的 recall_preview。
-DEFAULT_RECALL_PREVIEW = int(os.environ.get("OWNMEM_RECALL_PREVIEW", "0"))
+DEFAULT_RECALL_PREVIEW = _env_int("OWNMEM_RECALL_PREVIEW", 0)
 
 # 查询词超过这个数时做一次去虚词聚焦——整句塞进 BM25 会被连接词稀释
 MAX_QUERY_TOKENS = 30
@@ -198,7 +206,8 @@ def _is_first_turn(conn: sqlite3.Connection, session_id: str) -> bool:
     不会产生 recall 事件，只看 recall 会让「上次进度」在后续每轮重复出现。
     """
     row = conn.execute(
-        "SELECT 1 FROM audit_log WHERE session_id=? AND (event IN ('recall_turn','recall_empty','digest_inject') "
+        "SELECT 1 FROM audit_log WHERE session_id=? AND (event IN "
+        "('recall_turn','recall_empty','digest_inject','mcp_read','mcp_digest_read') "
         "OR (event='recall' AND turn_id='')) LIMIT 1",
         (session_id,),
     ).fetchone()
@@ -235,7 +244,7 @@ def recall_context(
         turn_id = uuid4().hex
         context = result["context"]
         event = "recall_blocked" if result["blocked"] else ("recall_turn" if context else "recall_empty")
-        if channel == "mcp":
+        if channel == "mcp" and not result["blocked"]:
             event = "mcp_read_request"
         rows = result["included"]
         audit.log(conn, event, agent=agent, session_id=session_id, mode=scope.mode, turn_id=turn_id,

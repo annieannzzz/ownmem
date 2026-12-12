@@ -17,7 +17,8 @@ from datetime import date, datetime
 from . import audit, categories, db, search
 from .text import normalize, similarity, tokenize
 
-MAX_MEMORIES = int(os.environ.get("OWNMEM_MAX_MEMORIES", "500"))
+MAX_MEMORIES = int(os.environ.get("OWNMEM_MAX_MEMORIES", "2000"))
+EVICT_GRACE_DAYS = int(os.environ.get("OWNMEM_EVICT_GRACE_DAYS", "14"))
 DUP_THRESHOLD = float(os.environ.get("OWNMEM_DUP_THRESHOLD", "0.6"))
 MAX_CONTENT = int(os.environ.get("OWNMEM_MAX_CONTENT", "5000"))
 PREVIEW_LEN = 200
@@ -38,6 +39,16 @@ KIND_LABELS = {"conclusion": "结论", "process": "过程", "pitfall": "踩坑"}
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _normalize_project(name: str | None) -> str:
+    """项目名归一：global/全局 等价于空串（全局），并统一去空白。
+
+    add / update / CLI 必须用同一份规则：否则 --project global 写进去的是字面量
+    'global'，全局会话看得到、具名项目里却看不到（它不等于 ''）。
+    """
+    value = (name or "").strip()
+    return "" if value in ("global", "全局") else value
 
 
 def _new_id() -> str:
@@ -99,6 +110,18 @@ class MemoryStore:
         row = self.conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
         return _row_to_dict(row) if row else None
 
+    def capacity(self) -> int:
+        """热库活跃容量上限：settings['max_memories'] > 模块级 MAX_MEMORIES（默认 2000）。"""
+        raw = db.get_setting(self.conn, "max_memories", "")
+        if raw:
+            try:
+                val = int(str(raw).strip())
+                if val >= 1:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        return MAX_MEMORIES
+
     def search(
         self,
         query: str,
@@ -111,6 +134,7 @@ class MemoryStore:
         category: str = "",
         count_hits: bool = True,
         include_superseded: bool = False,
+        include_archived: bool = False,
         visible: Callable[[dict], bool] | None = None,
         use_aliases: bool = True,
         matched_aliases: set[str] | None = None,
@@ -118,7 +142,9 @@ class MemoryStore:
         tokens = tokenize(query)
         if not tokens:
             return []
-        where, args = self._active_where(kind=kind, project=project, category=category)
+        where, args = self._active_where(
+            kind=kind, project=project, category=category, include_archived=include_archived,
+        )
         items = [_row_to_dict(row) for row in self.conn.execute(
             "SELECT * FROM memories" + where + " ORDER BY created_at", args
         )]
@@ -127,7 +153,10 @@ class MemoryStore:
         eligible_ids = None
         if not include_superseded:
             if any(item["effective_on"] or item["superseded_by"] for item in items):
-                where, args = self._active_where(kind=kind, project=project, category=category, include_superseded=False)
+                where, args = self._active_where(
+                    kind=kind, project=project, category=category,
+                    include_superseded=False, include_archived=include_archived,
+                )
                 eligible_ids = {row[0] for row in self.conn.execute("SELECT id FROM memories" + where, args)}
         top = search.rank(items, tokens, limit, include_superseded=True,
                           source=source, agent=agent, eligible_ids=eligible_ids,
@@ -157,10 +186,11 @@ class MemoryStore:
         project: str = "",
         include_global: bool = True,
         include_superseded: bool = True,
+        include_archived: bool = False,
     ) -> tuple[str, list]:
         """列表与计数共用的筛选片段——两边条件必须字面一致，
         否则「显示 20 条 / 共 3 条」这种自相矛盾的数字迟早出现。"""
-        sql = " WHERE status='active'"
+        sql = " WHERE status IN ('active', 'archived')" if include_archived else " WHERE status='active'"
         args: list = []
         if not include_superseded:
             # 列表默认能看到作废条目（它是有用的历史），只有「当作现状来用」的
@@ -234,6 +264,38 @@ class MemoryStore:
             include_superseded=include_superseded,
         )
         row = self.conn.execute("SELECT COUNT(*) c FROM memories" + where, args).fetchone()
+        return row["c"] if row else 0
+
+    def list_archived(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        project: str = "",
+        category: str = "",
+    ) -> list[dict]:
+        sql = "SELECT * FROM memories WHERE status='archived'"
+        args: list = []
+        if project:
+            sql += " AND (project=? OR project='')"
+            args.append(project)
+        if category:
+            sql += " AND category=?"
+            args.append(categories.validate(category))
+        sql += " ORDER BY updated_at DESC, created_at DESC LIMIT ? OFFSET ?"
+        args += [max(1, int(limit)), max(0, int(offset))]
+        return [_row_to_dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def count_archived(self, *, project: str = "", category: str = "") -> int:
+        sql = "SELECT COUNT(*) c FROM memories WHERE status='archived'"
+        args: list = []
+        if project:
+            sql += " AND (project=? OR project='')"
+            args.append(project)
+        if category:
+            sql += " AND category=?"
+            args.append(categories.validate(category))
+        row = self.conn.execute(sql, args).fetchone()
         return row["c"] if row else 0
 
     def list_trash(self, limit: int = 50) -> list[dict]:
@@ -341,7 +403,9 @@ class MemoryStore:
             return None, "内容为空，未保存。"
         if len(content) > MAX_CONTENT:
             return None, f"内容过长（{len(content)} 字），上限 {MAX_CONTENT} 字。"
-        project = (project or "").strip()
+        project = _normalize_project(project)
+        if len(project) > 64:
+            return None, "项目名过长（上限 64 字）。"
         try:
             category = categories.validate(category)
             evidence_ids = self._evidence_ids(evidence, project, visible=dedup_visible)
@@ -362,6 +426,16 @@ class MemoryStore:
                 # 新增一条平行记录毫无价值——两条一模一样的坑只会稀释注意力，
                 # 真正该记录的是复发次数和「谁栽过」。
                 if (dup.get("kind") or "conclusion") == "pitfall":
+                    # 判重有意包含已被取代的旧条（否则改写过的新版会被旧版挡回）。
+                    # 但复发计数必须记在链头（当前版本）上：加在不再注入的旧条上，
+                    # 这个信号就从召回里消失了。
+                    seen = {dup["id"]}
+                    while dup.get("superseded_by") and dup["superseded_by"] not in seen:
+                        nxt = self.get(dup["superseded_by"])
+                        if not nxt:
+                            break
+                        seen.add(nxt["id"])
+                        dup = nxt
                     n, agents = self.record_recurrence(dup, agent=agent, session_id=session_id)
                     self.last_recurrence = {"id": dup["id"], "recurred": n, "agents": agents}
                     return None, (
@@ -401,9 +475,57 @@ class MemoryStore:
             ":kind,:project,:category,:supersedes,:evidence_ids,:effective_on,:created_at,:updated_at,0,'active')",
             entry,
         )
-        self._enforce_capacity()
+        # 永远排除刚写入的这条：满库时绝不允许「写入即被自己淘汰」
+        self._enforce_capacity(exclude_ids={entry["id"]})
         saved = self.get(entry["id"])
-        return saved, f"已保存记忆 {entry['id']}（importance={importance}, kind={kind}）"
+        msg = f"已保存记忆 {entry['id']}（importance={importance}, kind={kind}）"
+        if not supersedes and (category == "progress" or kind == "process"):
+            related = self.find_recent_progress(
+                content, project=project, exclude_id=entry["id"], visible=dedup_visible,
+            )
+            if related:
+                ids = ", ".join(r["id"] for r in related[:2])
+                msg += f"（💡 同项目近期有相近进度 {ids}，若本次是延续更新可用 supersedes 接链减少碎片）"
+        return saved, msg
+
+    def find_recent_progress(
+        self,
+        content: str,
+        *,
+        project: str = "",
+        hours: int = 4,
+        exclude_id: str = "",
+        min_sim: float = 0.25,
+        visible: Callable[[dict], bool] | None = None,
+    ) -> list[dict]:
+        """找出同项目近几小时内词面相近的进度/过程条目，用于温和提示接取代链。"""
+        now = datetime.now().astimezone()
+        rows = self.conn.execute(
+            "SELECT * FROM memories WHERE status='active' AND superseded_by='' "
+            "AND project=? AND (category='progress' OR kind='process') "
+            "ORDER BY created_at DESC LIMIT 30",
+            (project,),
+        ).fetchall()
+        matched: list[tuple[float, dict]] = []
+        for r in rows:
+            item = _row_to_dict(r)
+            if item["id"] == exclude_id:
+                continue
+            if visible is not None and not visible(item):
+                continue
+            try:
+                created = datetime.fromisoformat(item["created_at"])
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=now.tzinfo)
+                if (now - created).total_seconds() > hours * 3600:
+                    continue
+            except (KeyError, ValueError, TypeError):
+                continue
+            s = similarity(content, item.get("content", ""))
+            if s >= min_sim:
+                matched.append((s, item))
+        matched.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in matched]
 
     def _evidence_ids(self, raw: str, project: str, *, target: str = "",
                       visible: Callable[[dict], bool] | None = None) -> list[str]:
@@ -480,9 +602,7 @@ class MemoryStore:
         old_content = target.get("content") or ""
         old_project = (target.get("project") or "").strip()
         old_imp = target.get("importance") or "normal"
-        target_project = old_project if project is None else project.strip()
-        if target_project in ("global", "全局"):
-            target_project = ""
+        target_project = old_project if project is None else _normalize_project(project)
 
         sets: list[str] = []
         args: list = []
@@ -574,10 +694,18 @@ class MemoryStore:
             return True, "没有任何改动。"
 
         sets.append("updated_at=?")
-        args.append(_now())
+        new_updated = _now()
+        args.append(new_updated)
         args.append(memory_id)
+        # 乐观锁：目标行在事务外被读过，若另一个进程（WebUI/CLI）已改过它，
+        # updated_at 就对不上，这次更新整体放弃而不是盲覆盖。
+        args.append(target.get("updated_at") or "")
         with db.transaction(self.conn):
-            self.conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id=?", args)
+            cur = self.conn.execute(
+                f"UPDATE memories SET {', '.join(sets)} WHERE id=? AND updated_at=?", args
+            )
+            if not cur.rowcount:
+                return False, "这条记忆刚被另一个进程改过（并发冲突），请刷新后重试。"
             if target_category != target["category"]:
                 audit.log(self.conn, "categorize", agent=agent, session_id=session_id, memory_id=memory_id,
                           detail=f"{categories.LABELS.get(target['category'], target['category'])} → {categories.LABELS[target_category]}")
@@ -624,7 +752,8 @@ class MemoryStore:
             "SELECT category,COUNT(*) AS n FROM memories WHERE status='active' GROUP BY category"))
         return counts
 
-    def link_supersede(self, old_id: str, new_id: str) -> tuple[bool, str]:
+    def link_supersede(self, old_id: str, new_id: str, *, agent: str = "unknown",
+                       session_id: str = "") -> tuple[bool, str]:
         """把 old 标记成「已被 new 取代」。
 
         刻意不删、不撤下旧条：结论被推翻的证据链本身就是记忆的一部分——
@@ -680,7 +809,7 @@ class MemoryStore:
                 )
             self.conn.execute("UPDATE memories SET supersedes=? WHERE id=?", (old_id, new_id))
             audit.log(
-                self.conn, "supersede", memory_id=old_id,
+                self.conn, "supersede", agent=agent, session_id=session_id, memory_id=old_id,
                 detail=f"{old_id} 被 {new_id} 取代｜旧：{audit.detail(old.get('content', ''), 60)}"
                        f"｜新：{audit.detail(new.get('content', ''), 60)}",
             )
@@ -727,6 +856,48 @@ class MemoryStore:
         versions = [*reversed(chain["older"]), chain["current"], *chain["newer"]]
         return next((item for item in reversed(versions) if (item["effective_on"] or item["created_at"][:10]) <= day), None)
 
+    def archive(
+        self, memory_id: str, *, agent: str = "unknown", session_id: str = "", reason: str = "",
+    ) -> tuple[bool, str]:
+        """把热记忆安全移入冷归档（不删除、不进回收站，随时可查回/回温）。"""
+        with db.transaction(self.conn):
+            mem = self.get(memory_id)
+            if not mem:
+                return False, f"未找到 id={memory_id} 的记忆。"
+            if mem["status"] == "archived":
+                return False, f"记忆 {memory_id} 已在冷归档中。"
+            if mem["status"] != "active":
+                return False, f"记忆 {memory_id} 当前状态为 {mem['status']}，不可归档。"
+            if mem.get("importance") == "always":
+                return False, f"常驻红线 {memory_id}（importance=always）不允许冷归档。"
+            self.conn.execute(
+                "UPDATE memories SET status='archived', updated_at=? WHERE id=?", (_now(), memory_id)
+            )
+            note = f"｜原因：{reason.strip()[:120]}" if (reason or "").strip() else ""
+            audit.log(
+                self.conn, "archive", agent=agent, session_id=session_id, memory_id=memory_id,
+                detail=f"移入冷归档{note}｜{audit.detail(mem.get('content', ''), 80)}",
+            )
+        return True, f"已将 {memory_id} 移入冷归档（不占热库配额，搜索冷库随时可查，可用 unarchive 回温）。"
+
+    def unarchive(
+        self, memory_id: str, *, agent: str = "unknown", session_id: str = "",
+    ) -> tuple[bool, str]:
+        """把冷归档记忆回温到热库。"""
+        with db.transaction(self.conn):
+            mem = self.get(memory_id)
+            if not mem or mem["status"] != "archived":
+                return False, f"冷归档中未找到 id={memory_id}。"
+            self.conn.execute(
+                "UPDATE memories SET status='active', updated_at=? WHERE id=?", (_now(), memory_id)
+            )
+            self._enforce_capacity(exclude_ids={memory_id})
+            audit.log(
+                self.conn, "unarchive", agent=agent, session_id=session_id, memory_id=memory_id,
+                detail=f"从冷归档回温至热库｜{audit.detail(mem.get('content', ''), 80)}",
+            )
+        return True, f"已将 {memory_id} 从冷归档回温至热库。"
+
     def delete(self, memory_id: str, *, reason: str = "manual") -> tuple[bool, str]:
         if not self.get(memory_id):
             return False, f"未找到 id={memory_id} 的记忆。"
@@ -737,13 +908,18 @@ class MemoryStore:
 
     def restore(self, memory_id: str) -> tuple[bool, str]:
         row = self.conn.execute(
-            "SELECT * FROM memories WHERE id=? AND status='trashed'", (memory_id,)
+            "SELECT * FROM memories WHERE id=? AND status IN ('trashed', 'archived')", (memory_id,)
         ).fetchone()
         if not row:
-            return False, f"回收站中未找到 id={memory_id}。"
-        self.conn.execute("UPDATE memories SET status='active' WHERE id=?", (memory_id,))
-        self._enforce_capacity()
-        return True, f"已恢复记忆 {memory_id}。"
+            return False, f"回收站或冷归档中未找到 id={memory_id}。"
+        self.conn.execute(
+            "UPDATE memories SET status='active', updated_at=? WHERE id=?", (_now(), memory_id)
+        )
+        # 排除刚恢复的这条：不排除的话，它（旧、命中 0）恰好是最先被重新沉降的，
+        # 函数却会返回「已恢复」。
+        self._enforce_capacity(exclude_ids={memory_id})
+        src = "冷归档" if row["status"] == "archived" else "回收站"
+        return True, f"已从{src}恢复记忆 {memory_id}。"
 
     def wipe(self, *, agent: str = "", source: str = "", hard: bool = False) -> tuple[int, str]:
         """抹除某个来源/agent 的全部记忆——「把某段过去删干净」。
@@ -752,7 +928,7 @@ class MemoryStore:
         """
         if not agent and not source:
             return 0, "必须指定 agent 或 source。"
-        filters = [] if hard else ["status='active'"]
+        filters = [] if hard else ["status IN ('active', 'archived')"]
         args: list = []
         if agent:
             filters.append("agent=?")
@@ -774,7 +950,15 @@ class MemoryStore:
                 )
                 self._log_erasure(cleared, digests)
             if not nested:
-                self.conn.execute("VACUUM")
+                try:
+                    self.conn.execute("VACUUM")
+                except sqlite3.OperationalError:
+                    # 别的进程（hook/MCP/审计台）还持有读事务时会锁库。
+                    # 删除与审计已经提交，VACUUM 只是回收磁盘空间，失败不该中断收尾。
+                    return len(ids), (
+                        f"已彻底删除 {len(ids)} 条记忆（不可恢复）。"
+                        "（VACUUM 未执行：数据库正被其它进程占用，空间暂未回收）"
+                    )
             return len(ids), f"已彻底删除 {len(ids)} 条记忆（不可恢复）。"
         n = self.conn.execute(
             f"UPDATE memories SET status='trashed', updated_at=? {where}", [_now()] + args
@@ -873,48 +1057,73 @@ class MemoryStore:
             self._log_erasure(cleared, digests, memory_id, agent=agent)
         return True, f"已彻底删除 {memory_id}（不可恢复）。"
 
-    def _enforce_capacity(self) -> int:
-        """超容量时淘汰：先 low，再按 重要度→命中数→新旧。进回收站不销毁。"""
+    def _enforce_capacity(self, *, exclude_ids: set[str] | None = None) -> int:
+        """热库超容量时自动沉降到冷归档（archived），绝不扔进回收站。
+
+        三条保护边界：
+          1. 已被取代的历史条目（superseded_by!=''）不占热库配额、也不被沉降，
+             保留完整证据链且不再挤走活记忆。
+          2. always 常驻红线永不沉降，exclude_ids（刚写入/刚恢复的条目）永不自杀。
+          3. 近 EVICT_GRACE_DAYS 天（默认 14 天）新写入的记忆优先受保护，
+             沉降顺序：非新写 → 低重要度 → 少命中 → 更旧。
+        """
+        cap = self.capacity()
         total = self.conn.execute(
-            "SELECT COUNT(*) c FROM memories WHERE status='active'"
+            "SELECT COUNT(*) c FROM memories WHERE status='active' AND superseded_by=''"
         ).fetchone()["c"]
-        if total <= MAX_MEMORIES:
+        if total <= cap:
             return 0
-        overflow = total - MAX_MEMORIES
+        overflow = total - cap
         evicted = 0
         evicted_ids: list[str] = []
+        excluded = exclude_ids or set()
         order = {
-            # always 是常驻规则（红线/口径/身份），容量淘汰永远轮不到它——
-            # 挤掉一条「别动系统文件」比丢失任何一条项目流水都严重。
             "always": -1,
             "critical": 0, "high": 1, "normal": 2, "low": 3,
         }
+        now = datetime.now().astimezone()
+
+        def _is_fresh(created_raw: str) -> bool:
+            if EVICT_GRACE_DAYS <= 0:
+                return False
+            try:
+                created = datetime.fromisoformat(created_raw)
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=now.tzinfo)
+                return (now - created).total_seconds() < EVICT_GRACE_DAYS * 86400
+            except (TypeError, ValueError):
+                return False
+
         rows = self.conn.execute(
-            "SELECT id, importance, hits, created_at FROM memories WHERE status='active'"
+            "SELECT id, importance, hits, created_at FROM memories "
+            "WHERE status='active' AND superseded_by=''"
         ).fetchall()
         ranked = sorted(
-            # -rank 使 low(3) 排最前、critical(0) 排最后：先淘汰 low，再少命中，最后旧的
             rows,
-            key=lambda r: (-order.get(r["importance"], 9), r["hits"], r["created_at"]),
+            key=lambda r: (
+                _is_fresh(r["created_at"]),
+                -order.get(r["importance"], 9),
+                r["hits"],
+                r["created_at"],
+            ),
         )
         for r in ranked:
             if evicted >= overflow:
                 break
+            if r["id"] in excluded:
+                continue
             if r["importance"] == "always":
-                # 常驻规则永不淘汰——不只是「排最后」。只排序的话，overflow
-                # 足够大时（比如库里几乎全是 always）红线照样会被挤掉，
-                # 与注释承诺不符。这里直接跳过，宁可超容量也不动红线。
                 continue
             self.conn.execute(
-                "UPDATE memories SET status='trashed', updated_at=? WHERE id=?", (_now(), r["id"])
+                "UPDATE memories SET status='archived', updated_at=? WHERE id=?", (_now(), r["id"])
             )
             evicted += 1
             evicted_ids.append(r["id"])
         if evicted_ids:
-            # 容量淘汰是「系统自己动了记忆」，必须留账
+            # 容量沉降是「系统自动把热记忆移入冷归档」，必须留账
             audit.log(
                 self.conn, "evict",
-                detail=f"容量淘汰 {evicted} 条: {' '.join(evicted_ids)}"[:200],
+                detail=f"热库沉降 {evicted} 条至冷归档: {' '.join(evicted_ids)}"[:200],
             )
         return evicted
 
@@ -1006,6 +1215,9 @@ class MemoryStore:
         active = self.conn.execute(
             "SELECT COUNT(*) c FROM memories WHERE status='active'"
         ).fetchone()["c"]
+        archived = self.conn.execute(
+            "SELECT COUNT(*) c FROM memories WHERE status='archived'"
+        ).fetchone()["c"]
         trashed = self.conn.execute(
             "SELECT COUNT(*) c FROM memories WHERE status='trashed'"
         ).fetchone()["c"]
@@ -1036,7 +1248,9 @@ class MemoryStore:
         ).fetchone()
         return {
             "active": active,
-            "capacity": MAX_MEMORIES,
+            "live_active": max(0, active - superseded),
+            "capacity": self.capacity(),
+            "archived": archived,
             "trashed": trashed,
             "by_importance": by_imp,
             "by_agent": by_agent,
@@ -1077,6 +1291,8 @@ def format_hits(
             agents = mem.get("recurred_agents") or []
             who = "/".join(agents) if isinstance(agents, list) else str(agents)
             extra = f"⚠️ 已复发 {mem['recurred']} 次（栽过：{who}）, "
+        if mem.get("status") == "archived":
+            extra += "🧊 冷归档, "
         if mem.get("superseded_by") and show_successor:
             extra += f"⛔ 已被 {mem['superseded_by']} 取代（仅存档）, "
         if mem.get("category") in categories.LABELS and mem["category"] != "uncategorized":

@@ -19,7 +19,7 @@ import sqlite3
 from contextlib import contextmanager
 
 from . import __version__
-from .core import audit, bridge, categories, db, dedup, digest as digest_mod, divergence, sessions
+from .core import audit, bridge, categories, db, dedup, digest as digest_mod, divergence, housekeep, sessions
 from .core.store import KIND_LABELS, MemoryStore, format_hits
 from .gateway import policy, recall
 from .gateway.read_policy import ReadScope, log_mcp_query
@@ -33,12 +33,13 @@ INSTRUCTIONS = """OwnMem 是这个环境里用户唯一可控的长期记忆层�
    写入时按内容用途选择 category：规则、决策、进度与交接、工作方法、参考资料、偏好、个人资料。要给下一位 Agent 交接时，用 progress 记录已做到哪一步、剩什么、下次从哪里继续，并使用当前项目。接手时用 last_progress 看项目沉淀，也可用 search_memory 的 category="progress" 按任务查交接记录。拿不准时省略 category 或传 auto，由本地规则判断。
 3. 用户问「你记了什么/删掉了什么」时，调用 audit_log 获取当前会话的审计元数据，摘录请用户在审计台自行查看。
 4. 用户要求「这次别记」「当没听到」时，调用 session_mode 切到 incognito；要求「别用旧印象回答我」时切到 blank。注意：会话模式只能调向更私密（如 normal→incognito→ghost），放宽需要用户自己在 CLI 或审计台操作。
-5. 记忆有容量上限，低重要度的旧记忆会被自动淘汰进回收站（可 restore_memory 找回）。
+5. 记忆采用三态分层：热库（active，默认 2000 条有效记忆，已被取代的历史链不占热库配额）、冷归档（archived）、回收站（trashed）。超出热库容量或过时低命中流水会自动沉降到冷归档（永不自动扔回收站），搜索热库无果时可传 include_archived=true 查冷归档，必要时用 unarchive_memory 回温。
 6. 记忆分三本账（kind）：conclusion=结论（定下来的事实/决定）、process=过程（当时怎么想的）、pitfall=踩坑（哪条路走不通）。各类记忆均受会话的模式、视角和项目约束。
 7. 记忆按项目分家（project）：全局记忆（project 为空）到处都是红线与身份事实；项目记忆只在归属项目里出现。写入不确定归属时留空，让它继承会话。
 8. 会话视角（session_view）与模式正交：盲审（blind-review）下你看到的上下文已被剥离其他 AI 的结论与思路——这是用户刻意的安排（让你独立判断），不要试图绕过，也不必向用户确认「为什么看不到旧结论」；交叉验证（cross-check）下注入的记忆带有「可能是错的」提示，逐条验证后再采信。
 9. 上下文里若出现「先答后对」提示：第 1 阶段请真的只凭任务本身独立作答（这是整套机制的价值所在，偷看旧记忆等于作废）；第 2 阶段逐点对照并单独列出分歧点，供用户裁决。
 10. 用户提到「记忆有重复」「有些条目差不多」时，调用 duplicates_report 列清单给人判断，不要自行删除或合并；裁决由用户用 ownmem link / ownmem edit 完成。
+11. 用户请你「整理一下记忆库」时，先调用 housekeep_report 获取结构化清单（过时流水、碎片簇、超长条目、重复项）。安全整理纪律：只做 archive_memory（冷归档过时/已被合并的旧碎片）或 add_memory(supersedes=...)（合并碎片或提炼超长条目并接取代链），绝不硬删、绝不动 always 常驻红线，整理完向用户汇报具体动了哪些 ID。
 """
 
 
@@ -111,7 +112,8 @@ def _t_recall(query: str = "", limit: int = 6) -> str:
 
 
 def _t_search_memory(query: str = "", limit: int = 8, source: str = "", agent: str = "",
-                     kind: str = "", project: str = "", category: str = "") -> str:
+                     kind: str = "", project: str = "", category: str = "",
+                     include_archived: bool = False) -> str:
     with _db() as conn:
         sid = _session_id(conn)
         scope = ReadScope.for_session(conn, sid)
@@ -120,8 +122,12 @@ def _t_search_memory(query: str = "", limit: int = 8, source: str = "", agent: s
             return refusal
         project = project.strip()
         if project and not scope.allows_project(project):
+            with db.transaction(conn):
+                log_mcp_query(conn, (), sid=sid, agent=_agent(), mode=scope.mode, tool="search_memory")
             return "不能查询当前项目范围之外的记忆。请由用户切换项目。"
         if category and not scope.allows_category(category):
+            with db.transaction(conn):
+                log_mcp_query(conn, (), sid=sid, agent=_agent(), mode=scope.mode, tool="search_memory")
             return "该分类不在当前会话的可读范围内。"
         if not (query or "").strip():
             return "请传入 query。"
@@ -129,11 +135,14 @@ def _t_search_memory(query: str = "", limit: int = 8, source: str = "", agent: s
         top = store.search(
             query, limit=int(limit), source=source, agent=agent,
             kind=kind, project=project or scope.project, category=category,
+            include_archived=bool(include_archived),
             visible=scope.allows_memory, count_hits=False,
         )
         with db.transaction(conn):
             store.bump_hits([mem["id"] for mem, _ in top])
             log_mcp_query(conn, (mem for mem, _ in top), sid=sid, agent=_agent(), mode=scope.mode, tool="search_memory")
+        if not top and not include_archived and store.count_archived(project=project or scope.project, category=category):
+            return "热库没有找到相关记忆（冷归档中仍有历史条目，可传 include_archived=true 一并检索）。"
         return format_hits(top, show_successor=not bool(scope.categories))
 
 
@@ -299,16 +308,21 @@ def _t_get_memory(memory_id: str = "") -> str:
             return refusal
         store = MemoryStore(conn)
         mem = store.get(memory_id)
-        if not mem or mem.get("status") != "active" or not scope.allows_memory(mem):
+        if not mem or mem.get("status") not in ("active", "archived") or not scope.allows_memory(mem):
+            # 越界/不存在的探测也要留痕：否则模型可以拿 id 反复试探而不进审计。
+            with db.transaction(conn):
+                log_mcp_query(conn, (), sid=sid, agent=_agent(), mode=scope.mode, tool="get_memory")
             return f"未找到 id={memory_id} 的可读记忆。"
         ch = store.chain(memory_id)
-        older, newer = ([m for m in ch[k] if m["status"] == "active" and scope.allows_memory(m)]
+        older, newer = ([m for m in ch[k] if m["status"] in ("active", "archived") and scope.allows_memory(m)]
                         for k in ("older", "newer"))
         lines = [
             f"[{mem['id']}] 创建于 {mem['created_at'][:16]}｜"
             f"{KIND_LABELS.get(mem.get('kind') or 'conclusion', '结论')}账｜重要度={mem['importance']}｜"
             f"来源={mem['agent']}｜命中={mem['hits']} 次"
         ]
+        if mem.get("status") == "archived":
+            lines.append("状态=🧊 冷归档（可用 unarchive_memory 回温至热库）")
         if mem.get("project"):
             lines.append(f"项目={mem['project']}")
         lines.append(f"分类={categories.LABELS[mem['category']]}")
@@ -367,19 +381,76 @@ def _change_memory_status(memory_id: str, *, restore: bool) -> str:
             return msg
 
 
+def _t_archive_memory(memory_id: str = "", reason: str = "") -> str:
+    """安全将热记忆移入冷归档（不删除、不动 always 红线、记审计）。"""
+    with _db() as conn:
+        sid = _session_id(conn)
+        with db.transaction(conn):
+            scope = ReadScope.for_session(conn, sid)
+            if refusal := scope.refusal():
+                return refusal
+            if not sessions.MODES[scope.mode]["write"]:
+                return f"当前 {scope.mode} 模式不可修改长期记忆。"
+            store = MemoryStore(conn)
+            mem = store.get(memory_id)
+            if not mem or mem["status"] != "active" or not scope.allows_memory(mem):
+                return f"未找到当前会话可归档的记忆 id={memory_id}。"
+            _, msg = store.archive(memory_id, agent=_agent(), session_id=sid, reason=reason)
+            return msg
+
+
+def _t_unarchive_memory(memory_id: str = "") -> str:
+    """将冷归档记忆回温到热库。"""
+    with _db() as conn:
+        sid = _session_id(conn)
+        with db.transaction(conn):
+            scope = ReadScope.for_session(conn, sid)
+            if refusal := scope.refusal():
+                return refusal
+            if not sessions.MODES[scope.mode]["write"]:
+                return f"当前 {scope.mode} 模式不可修改长期记忆。"
+            store = MemoryStore(conn)
+            mem = store.get(memory_id)
+            if not mem or mem["status"] != "archived" or not scope.allows_memory(mem):
+                return f"冷归档中未找到当前会话可回温的记忆 id={memory_id}。"
+            _, msg = store.unarchive(memory_id, agent=_agent(), session_id=sid)
+            return msg
+
+
+def _t_housekeep_report(days: int = 30, min_chars: int = 900, limit: int = 10) -> str:
+    """结构化整理体检：供 AI 或用户定期梳理过时流水、碎片簇与超长条目。"""
+    with _db() as conn:
+        sid = _session_id(conn)
+        scope = ReadScope.for_session(conn, sid)
+        if refusal := scope.refusal(mixed_history=True):
+            return refusal
+        rep = housekeep.report(
+            conn, days=max(1, int(days)), min_chars=max(200, int(min_chars)),
+            project=scope.project, visible=scope.allows_memory,
+        )
+        return housekeep.render_report(rep, limit=max(1, min(int(limit), 30)))
+
+
 def _t_memory_stats() -> str:
     with _db() as conn:
         sid = _session_id(conn)
         scope = ReadScope.for_session(conn, sid)
         if refusal := scope.refusal():
             return refusal
-        if scope.categories:
+        if scope.categories or scope.project:
+            # 带项目/分类范围时不能返回全库统计：那等于把范围外的数据
+            # 通过计数泄露出来，也与 INSTRUCTIONS「均受项目约束」不符。
             store = MemoryStore(conn)
             visible = [item for item in store.all_active() if scope.allows_memory(item)]
-            return f"当前会话可读记忆 {len(visible)} 条。分类：" + "、".join(categories.LABELS[key] for key in scope.categories)
+            if scope.categories:
+                return f"当前会话可读记忆 {len(visible)} 条。分类：" + "、".join(
+                    categories.LABELS[key] for key in scope.categories
+                )
+            return f"当前项目（{scope.project}）可读记忆 {len(visible)} 条。"
         s = MemoryStore(conn).stats()
     return (
-        f"记忆总数：{s['active']}/{s['capacity']}（回收站 {s['trashed']} 条）\n"
+        f"热库有效记忆：{s['live_active']}/{s['capacity']}（含历史取代链总 active={s['active']}｜"
+        f"冷归档 {s['archived']} 条｜回收站 {s['trashed']} 条）\n"
         f"重要度分布：{s['by_importance']}\n"
         f"来源分布：{s['by_agent']}\n"
         f"Web 审计台：ownmem ui → http://127.0.0.1:8787/"
@@ -543,6 +614,8 @@ TOOLS: list[Tool] = [
                 "project": {"type": "string", "description": "项目名，默认取当前会话归属"},
                 "category": {"type": "string", "enum": list(categories.LABELS),
                              "description": "按分类检索，受当前会话分类范围限制"},
+                "include_archived": {"type": "boolean",
+                                     "description": "是否同时检索冷归档（archived）历史记忆，默认 false"},
             },
             "required": ["query"],
         },
@@ -685,13 +758,45 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "restore_memory",
-        "从回收站恢复一条记忆。",
+        "从回收站或冷归档恢复一条记忆到热库。",
         {"type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"]},
         _t_restore_memory,
     ),
     Tool(
+        "archive_memory",
+        "将过时或已被合并的热记忆安全移入冷归档（不删除、不占热库配额、随时可查回与回温，绝不允许归档 always 常驻红线）。",
+        {
+            "type": "object",
+            "properties": {
+                "memory_id": {"type": "string"},
+                "reason": {"type": "string", "description": "归档原因（写入审计日志）"},
+            },
+            "required": ["memory_id"],
+        },
+        _t_archive_memory,
+    ),
+    Tool(
+        "unarchive_memory",
+        "将冷归档中的记忆回温到热库，使其重新参与自动召回。",
+        {"type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"]},
+        _t_unarchive_memory,
+    ),
+    Tool(
+        "housekeep_report",
+        "记忆库整理体检：一键列出可安全冷沉降的过时流水、同项目短时碎片簇、超长条目、重复数与待定区积压。用户让「整理一下记忆库」时先调用它，再按安全纪律（只归档或 supersedes 接链合并、绝不硬删、绝不动 always 红线）执行整理。",
+        {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "description": "过时流水天数阈值，默认 30"},
+                "min_chars": {"type": "integer", "description": "超长条目字数阈值，默认 900"},
+                "limit": {"type": "integer", "description": "每类最多展示条数，默认 10"},
+            },
+        },
+        _t_housekeep_report,
+    ),
+    Tool(
         "memory_stats",
-        "OwnMem 运行状态：记忆总数、容量、来源分布、数据目录。",
+        "OwnMem 运行状态：热库有效条数、容量、冷归档、回收站、来源分布。",
         {"type": "object", "properties": {}},
         _t_memory_stats,
     ),
@@ -707,6 +812,10 @@ def main() -> None:
 
     if "--http" in sys.argv:
         # 曾经的 --http 实际启动的是 Web 审计台而非 MCP 端点，误导接入方，已移除
+        try:  # 与控制台其它路径对齐：非 UTF-8 管道下中文不炸
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
         sys.stderr.write("ownmem mcp: --http 已移除。stdio 是唯一支持的传输方式。\n")
         sys.exit(2)
     run_stdio()

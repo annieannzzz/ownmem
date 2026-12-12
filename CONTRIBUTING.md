@@ -36,7 +36,7 @@ Or run everything:
 PYTHONPATH=. sh -c 'for f in tests/test_*.py; do python "$f" || exit 1; done'
 ```
 
-CI runs the same suite on Python 3.10–3.13. If you add a feature, add a test — especially for anything that changes recall, the write gate or storage.
+CI runs the same suite on Python 3.10–3.14 (Linux and Windows) plus a ruff lint pass. If you add a feature, add a test — especially for anything that changes recall, the write gate or storage.
 
 ## Code style
 

@@ -33,7 +33,7 @@ PASS, FAIL = [], []
 
 def check(name: str, cond: bool, extra: str = "") -> None:
     (PASS if cond else FAIL).append(name)
-    print(f"{'✅' if cond else '❌'} {name}" + (f"  → {extra}" if extra and not cond else ""))
+    print(f"{'OK' if cond else 'FAIL'} {name}" + (f"  → {extra}" if extra and not cond else ""))
 
 
 def main() -> int:

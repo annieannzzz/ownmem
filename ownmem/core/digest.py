@@ -266,6 +266,7 @@ def forget_memories(conn: sqlite3.Connection, memory_ids: set[str]) -> int:
             old_labels.add(_topic_label(row[0]))
 
     changed = 0
+    digest_ids: set[str] = set()
     for row in conn.execute("SELECT * FROM session_digests").fetchall():
         d = _row_to_digest(row, raw_topics=True)
         writes = [w for w in d["writes"] if w["id"] not in memory_ids]
@@ -282,17 +283,26 @@ def forget_memories(conn: sqlite3.Connection, memory_ids: set[str]) -> int:
         )]
         if writes == d["writes"] and topics == d["topics"] and d["session_id"] not in affected_sessions:
             continue
+        digest_ids.add(d["id"])
         if d["note"] or writes or topics:
-            d.update(writes=writes, topics=topics)
-            conn.execute("UPDATE session_digests SET text=?, writes=?, topics=? WHERE id=?", (
+            # 计数必须跟列表一起重建：删掉写入条目后仍显示旧 writes_n，
+            # 渲染出来就是「本次写入 3 条」却只列出 2 条的自相矛盾账目。
+            d.update(writes=writes, topics=topics, writes_n=len(writes))
+            conn.execute("UPDATE session_digests SET text=?, writes=?, topics=?, writes_n=? WHERE id=?", (
                 _render_text(d), json.dumps(writes, ensure_ascii=False),
-                json.dumps(topics, ensure_ascii=False), d["id"],
+                json.dumps(topics, ensure_ascii=False), d["writes_n"], d["id"],
             ))
         else:
             conn.execute("DELETE FROM session_digests WHERE id=?", (d["id"],))
-        audit.forget_turn_items(conn, {d["id"]})
-        conn.execute("UPDATE audit_log SET detail='' WHERE event IN ('digest_inject','mcp_digest_read') AND memory_id=?", (d["id"],))
         changed += 1
+    if digest_ids:
+        # 一次扫描处理全部受影响沉淀：逐条调用是 O(D×审计表)，purge 一条被
+        # 上百个会话读过的记忆时会从毫秒级变分钟级。
+        audit.forget_turn_items(conn, digest_ids)
+        conn.executemany(
+            "UPDATE audit_log SET detail='' WHERE event IN ('digest_inject','mcp_digest_read') AND memory_id=?",
+            [(did,) for did in digest_ids],
+        )
     return changed
 
 

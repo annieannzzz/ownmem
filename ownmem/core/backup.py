@@ -30,7 +30,7 @@ TRANSIENT_PREFIXES = ("active_session:", "af:", "af_answer:", "agy_last_prompt:"
 TABLES = ("memories", "sessions", "session_digests", "audit_log", "settings")
 FORMAT_VERSION = 1
 ROW_TABLES = {
-    "memories": "memories", "trash": "memories", "sessions": "sessions",
+    "memories": "memories", "archived": "memories", "trash": "memories", "sessions": "sessions",
     "digests": "session_digests", "audit": "audit_log",
 }
 
@@ -60,8 +60,9 @@ def _export_snapshot(conn: sqlite3.Connection, version: str) -> dict:
         "format_version": FORMAT_VERSION,
         "version": version,
         "exported_at": audit.now(),
-        "note": "整本账带走：记忆、回收站、审计流水、会话、沉淀、设置全在里面。",
+        "note": "整本账带走：热记忆、冷归档、回收站、审计流水、会话、沉淀、设置全在里面。",
         "memories": _rows(conn, "SELECT * FROM memories WHERE status='active' ORDER BY created_at"),
+        "archived": _rows(conn, "SELECT * FROM memories WHERE status='archived' ORDER BY updated_at"),
         "trash": _rows(conn, "SELECT * FROM memories WHERE status='trashed' ORDER BY updated_at"),
         "audit": _rows(conn, "SELECT * FROM audit_log ORDER BY seq"),
         "sessions": _rows(conn, "SELECT * FROM sessions ORDER BY started_at"),
@@ -80,7 +81,9 @@ def _validate_rows(conn: sqlite3.Connection, section: str, rows: list) -> None:
     if section != "audit":
         required.add("id")
     json_lists = {
-        "memories": ("tags", "recurred_agents", "evidence_ids"), "trash": ("tags", "recurred_agents", "evidence_ids"),
+        "memories": ("tags", "recurred_agents", "evidence_ids"),
+        "archived": ("tags", "recurred_agents", "evidence_ids"),
+        "trash": ("tags", "recurred_agents", "evidence_ids"),
         "digests": ("writes", "topics"),
     }.get(section, ())
     for i, row in enumerate(rows, 1):
@@ -118,10 +121,10 @@ def _validate_rows(conn: sqlite3.Connection, section: str, rows: list) -> None:
                 valid = all(isinstance(item, str) for item in items)
             if not valid:
                 raise ValueError(f"{prefix}的 {key} 包含无效条目。")
-        if section in ("memories", "trash"):
+        if section in ("memories", "archived", "trash"):
             if "category" in row:
                 categories.validate(row["category"])
-            expected_status = "trashed" if section == "trash" else "active"
+            expected_status = {"trash": "trashed", "archived": "archived"}.get(section, "active")
             if row.get("status", expected_status) != expected_status:
                 raise ValueError(f"{prefix}的 status 和所在集合不一致。")
             day = row.get("effective_on", "")
@@ -138,7 +141,9 @@ def _validate_rows(conn: sqlite3.Connection, section: str, rows: list) -> None:
 
 def _validate_bundle(conn: sqlite3.Connection, bundle: dict, *, complete: bool) -> None:
     for section in ROW_TABLES:
-        rows = bundle.get(section, [] if not complete else None)
+        # 旧版备份不含 archived 字段，允许省略以保持向后兼容
+        optional = section == "archived"
+        rows = bundle.get(section, [] if (not complete or optional) else None)
         if not isinstance(rows, list):
             raise ValueError(f"备份缺少有效的 {section} 数组。")
         _validate_rows(conn, section, rows)
@@ -220,13 +225,14 @@ def import_bundle(
         raise ValueError("不支持此备份格式版本，请用兼容版本的 OwnMem 恢复。")
     _validate_bundle(conn, bundle, complete=replace or "format_version" in bundle)
     memories = bundle.get("memories", [])
+    archived = bundle.get("archived", [])
     trash = bundle.get("trash", [])
     sessions = bundle.get("sessions", [])
     digests = bundle.get("digests", [])
     settings = bundle.get("settings", {})
     audit_rows = bundle.get("audit", [])
 
-    added = {"memories": 0, "trash": 0, "sessions": 0, "digests": 0,
+    added = {"memories": 0, "archived": 0, "trash": 0, "sessions": 0, "digests": 0,
              "settings": 0, "audit": 0}
     with db.transaction(conn):
         if replace:
@@ -234,6 +240,8 @@ def import_bundle(
                 conn.execute(f"DELETE FROM {table}")
         added["memories"] = _insert_rows(
             conn, "memories", _sanitize_memories(memories, status="active"), ignore=not replace)
+        added["archived"] = _insert_rows(
+            conn, "memories", _sanitize_memories(archived, status="archived"), ignore=not replace)
         added["trash"] = _insert_rows(
             conn, "memories", _sanitize_memories(trash, status="trashed"), ignore=not replace)
         added["sessions"] = _insert_rows(conn, "sessions", sessions, ignore=not replace)
@@ -255,9 +263,9 @@ def import_bundle(
             detail=(
                 f"{'整本还原' if replace else '合并导入'}备份（导出时间 "
                 f"{bundle.get('exported_at', '?')}）：记忆 +{added['memories']}、"
-                f"回收站 +{added['trash']}、会话 +{added['sessions']}、"
-                f"沉淀 +{added['digests']}、设置 +{added['settings']}、"
-                f"审计 +{added['audit']}"
+                f"冷归档 +{added['archived']}、回收站 +{added['trash']}、"
+                f"会话 +{added['sessions']}、沉淀 +{added['digests']}、"
+                f"设置 +{added['settings']}、审计 +{added['audit']}"
             ),
         )
     return added

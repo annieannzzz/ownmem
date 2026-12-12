@@ -18,9 +18,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .core import audit, backup, bridge, categories, db, dedup, digest as digest_mod, divergence, sessions, triage
+from .core import audit, backup, bridge, categories, db, dedup, digest as digest_mod, divergence, housekeep, sessions, triage
 from .core.store import (
-    DUP_THRESHOLD, KIND_LABELS, MAX_CONTENT, PREVIEW_LEN, VALID_IMPORTANCE, VALID_KINDS,
+    MAX_MEMORIES, PREVIEW_LEN, VALID_IMPORTANCE, VALID_KINDS,
     MemoryStore, format_hits,
 )
 from .core.text import strip_bom
@@ -131,6 +131,12 @@ def cmd_recall(args) -> int:
         or os.environ.get("OWNMEM_SESSION", "")
     )
     agent = args.agent or {"claude": "claude-code", "codex": "codex"}.get(args.hook, "cli")
+
+    if args.hook != "none" and args.json:
+        # hook 模式输出的是 harness 协议 JSON，--json 没有可发挥的余地。
+        # 静默忽略会让脚本拿到非预期格式，明确拒绝更好。
+        sys.stderr.write("--json 只用于手动召回；--hook 模式固定输出 harness 协议 JSON。\n")
+        return 1
 
     if args.preview:
         if args.hook != "none":
@@ -252,6 +258,11 @@ def cmd_answer_first(args) -> int:
         return 0
 
     if action == "begin":
+        if sessions.af_phase(conn, sid):
+            sys.stdout.write(
+                f"已处于 {sessions.af_phase(conn, sid)} 阶段；如需重新开始，先 ownmem answer-first cancel。\n"
+            )
+            return 1
         sessions.af_set_phase(conn, sid, "independent", agent=args.agent)
         sys.stdout.write(
             f"[{sid}] 先答后对 · 第 1 阶段开始：旧记忆与历史进度已屏蔽（常驻红线除外）。\n"
@@ -260,6 +271,9 @@ def cmd_answer_first(args) -> int:
         return 0
 
     if action == "submit":
+        if sessions.af_phase(conn, sid) != "independent":
+            sys.stdout.write("当前不在独立作答期（先 ownmem answer-first begin）。\n")
+            return 1
         if not args.content:
             sys.stdout.write("用法：ownmem answer-first submit \"独立方案全文\"\n")
             return 1
@@ -336,6 +350,7 @@ def cmd_duplicates(args) -> int:
                 for p in rep["pairs"]
             ],
             "clusters": [[m["id"] for m in c] for c in rep["clusters"]],
+            **({"topics": dedup.topic_report(MemoryStore(conn).all_active())} if args.topics else {}),
         }
         sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return 0
@@ -355,7 +370,7 @@ def cmd_link(args) -> int:
     """
     conn = _conn()
     store = MemoryStore(conn)
-    ok, msg = store.link_supersede(args.old, args.new)
+    ok, msg = store.link_supersede(args.old, args.new, agent=args.agent)
     sys.stdout.write(msg + "\n")
     if ok:
         sys.stdout.write(f"可用 ownmem chain {args.old} 复查；旧条保留在库里，只是不再注入。\n")
@@ -372,7 +387,7 @@ def cmd_status(args) -> int:
     sys.stdout.write(
         f"会话：{st['session_id']}　模式：{st['mode']}"
         f"（读={'是' if st['read_allowed'] else '否'}，写={'是' if st['write_allowed'] else '否'}）\n"
-        f"记忆：{s['active']}/{s['capacity']} 条（回收站 {s['trashed']}）｜来源分布：{s['by_agent']}\n"
+        f"记忆：热库有效 {s['live_active']}/{s['capacity']} 条（含历史链 {s['active']}｜冷归档 {s['archived']}｜回收站 {s['trashed']}）｜来源分布：{s['by_agent']}\n"
         f"待定区：{st['staged_count']} 条\n"
         f"数据目录：{s['home']}\n"
     )
@@ -479,6 +494,100 @@ def cmd_chain(args) -> int:
     return 0
 
 
+def cmd_capacity(args) -> int:
+    """查看 / 设置热库有效记忆容量上限（超出后自动沉降到冷归档，不进回收站）。"""
+    conn = _conn()
+    store = MemoryStore(conn)
+    if args.reset:
+        conn.execute("DELETE FROM settings WHERE key='max_memories'")
+        sys.stdout.write(f"已恢复默认热库容量上限：{MAX_MEMORIES} 条。\n")
+        return 0
+    if args.limit is None:
+        s = store.stats()
+        src = "（来自 settings）" if db.get_setting(conn, "max_memories") else "（默认值）"
+        sys.stdout.write(
+            f"热库有效记忆：{s['live_active']} / {s['capacity']} 条{src}"
+            f"（历史取代链 {s['superseded']} 条不占配额｜冷归档 {s['archived']} 条｜回收站 {s['trashed']} 条）\n"
+            f"调整：ownmem capacity 3000　｜　恢复默认：ownmem capacity --reset\n"
+        )
+        return 0
+    if args.limit < 10:
+        sys.stderr.write("热库容量上限不能小于 10。\n")
+        return 1
+    db.set_setting(conn, "max_memories", str(args.limit))
+    sys.stdout.write(f"热库容量上限已设为 {args.limit} 条（超出后自动沉降到冷归档，不进回收站）。\n")
+    return 0
+
+
+def cmd_archive(args) -> int:
+    conn = _conn()
+    store = MemoryStore(conn)
+    failed = False
+    for mid in args.id:
+        ok, msg = store.archive(mid, agent=args.agent, reason=args.reason or "")
+        sys.stdout.write(msg + "\n")
+        if not ok:
+            failed = True
+    return 1 if failed else 0
+
+
+def cmd_unarchive(args) -> int:
+    conn = _conn()
+    store = MemoryStore(conn)
+    failed = False
+    for mid in args.id:
+        ok, msg = store.unarchive(mid, agent=args.agent)
+        sys.stdout.write(msg + "\n")
+        if not ok:
+            failed = True
+    return 1 if failed else 0
+
+
+def cmd_archived(args) -> int:
+    conn = _conn()
+    store = MemoryStore(conn)
+    items = store.list_archived(limit=args.limit, project=args.project or "", category=args.category or "")
+    if args.json:
+        sys.stdout.write(json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if not items:
+        sys.stdout.write("冷归档为空。\n")
+        return 0
+    for m in items:
+        sys.stdout.write(f"[{m['id']}] {(m.get('updated_at') or m['created_at'])[:16]} ({m['importance']}/{m['agent']}) {m['content'][:90]}\n")
+    return 0
+
+
+def cmd_tidy(args) -> int:
+    """记忆库整理体检与自动冷沉降（默认只出清单；加 --apply 才执行沉降，绝不删除）。"""
+    conn = _conn()
+    if args.apply:
+        res = housekeep.tidy(
+            conn, days=args.days, max_hits=args.max_hits, dry_run=False,
+            agent=args.agent, project=args.project or "",
+        )
+        if args.json:
+            sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if res["archived"]:
+            sys.stdout.write(
+                f"已自动沉降 {res['archived']} 条过时流水至冷归档（不删除、随时可查回/回温）：\n"
+            )
+            for item in res["candidates"]:
+                sys.stdout.write(f"  - [{item['id']}] ({item['reason']}) {item['preview']}\n")
+        else:
+            sys.stdout.write(f"没有符合沉降条件的过时流水（阈值 >{args.days} 天且命中 <={args.max_hits}）。\n")
+        return 0
+    rep = housekeep.report(conn, days=args.days, min_chars=args.min_chars, project=args.project or "")
+    if args.json:
+        sys.stdout.write(json.dumps(rep, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    sys.stdout.write(housekeep.render_report(rep, limit=args.limit) + "\n")
+    if rep["stale_candidates"]:
+        sys.stdout.write(f"\n执行自动冷沉降：ownmem tidy --days {args.days} --apply\n")
+    return 0
+
+
 def cmd_budget(args) -> int:
     """查看 / 设置每轮注入预算（v2 §3.8）。"""
     from .gateway import recall as recall_mod
@@ -549,6 +658,13 @@ def cmd_project(args) -> int:
     sid = _resolve_session(args, conn)
     cur = sessions.get_project(conn, sid)
     default = db.get_setting(conn, "default_project", "")
+
+    if args.clear and args.project:
+        sys.stderr.write("--clear 与项目名不能同时使用（要么切到某项目，要么退回全局）。\n")
+        return 1
+    if args.default and not args.project and not args.clear:
+        sys.stderr.write("--default 要配合项目名使用（或与 --clear 一起清空默认项目）。\n")
+        return 1
 
     if args.clear:
         sessions.set_project(conn, sid, "", agent=args.agent)
@@ -800,9 +916,12 @@ def cmd_search(args) -> int:
         project=project, kind=args.kind or "", category=args.category,
         visible=(lambda item: scope.allows_category(item["category"])) if scope.categories and not args.force else None,
         include_superseded=getattr(args, "superseded", False),
+        include_archived=getattr(args, "archived", False),
     )
     for mem, _ in top:
-        audit.log(conn, "recall", agent=args.agent, session_id=sid, memory_id=mem["id"],
+        # 独立事件而不是 recall：手动检索没有轮次，混进召回流水会被回执
+        # 误报成「旧版读取记录」，还会让 _is_first_turn 永远判假。
+        audit.log(conn, "search", agent=args.agent, session_id=sid, memory_id=mem["id"],
                   detail=audit.detail(mem["content"], 80))
     sys.stdout.write(format_hits(top, preview=not args.full) + "\n")
     return 0
@@ -869,26 +988,32 @@ def cmd_show(args) -> int:
 def cmd_delete(args) -> int:
     conn = _conn()
     store = MemoryStore(conn)
+    failed = 0
     # 删除与审计同事务：原子成立（不留「删了没记账」的窗口），且只刷一次盘
     with db.transaction(conn):
         for mid in args.id:
             ok, msg = store.delete(mid)
             if ok:
                 audit.log(conn, "delete", agent=args.agent, memory_id=mid)
+            else:
+                failed += 1
             sys.stdout.write(msg + "\n")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_restore(args) -> int:
     conn = _conn()
     store = MemoryStore(conn)
+    failed = 0
     with db.transaction(conn):
         for mid in args.id:
             ok, msg = store.restore(mid)
             if ok:
                 audit.log(conn, "restore", agent=args.agent, memory_id=mid)
+            else:
+                failed += 1
             sys.stdout.write(msg + "\n")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_trash(args) -> int:
@@ -912,15 +1037,17 @@ def cmd_wipe(args) -> int:
     # 待定区也是一处落盘，抹除时必须一并清掉，否则「删干净」是句空话
     # （待定条目只带 agent 不带 source，所以只有按 agent 抹除时能匹配）
     n_staged = policy.discard_staged_by_agent(conn, args.agent_filter or "") if args.agent_filter else 0
-    if args.hard:
-        audit.log(conn, "wipe", agent=args.agent,
-                  detail=f"hard agent={args.agent_filter} source={args.source} n={n}")
-    else:
-        audit.log(conn, "wipe", agent=args.agent, detail=f"agent={args.agent_filter} source={args.source} n={n}")
+    if n or n_staged:
+        # 0 条也记一笔「抹除过」会让账本失真：抹除事件必须对应真的抹掉了东西。
+        if args.hard:
+            audit.log(conn, "wipe", agent=args.agent,
+                      detail=f"hard agent={args.agent_filter} source={args.source} n={n}")
+        else:
+            audit.log(conn, "wipe", agent=args.agent, detail=f"agent={args.agent_filter} source={args.source} n={n}")
     sys.stdout.write(msg + "\n")
     if n_staged:
         sys.stdout.write(f"待定区一并清空 {n_staged} 条（agent={args.agent_filter}）。\n")
-    return 0
+    return 0 if (n or n_staged) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -949,7 +1076,7 @@ def cmd_promote(args) -> int:
     sys.stdout.write(res["message"] + "\n")
     for msg in res.get("skipped", []):
         sys.stdout.write("  跳过：" + msg + "\n")
-    return 0
+    return 0 if (res["saved"] or not ids) else 1
 
 
 def cmd_discard(args) -> int:
@@ -958,7 +1085,7 @@ def cmd_discard(args) -> int:
     ids = [s.strip() for s in (args.ids or "").split(",") if s.strip()]
     n = policy.discard(conn, sid, sids=ids, agent=args.agent or "")
     sys.stdout.write(f"已丢弃 {n} 条。\n")
-    return 0
+    return 0 if (n or not ids) else 1
 
 
 def cmd_staged_prune(args) -> int:
@@ -1132,8 +1259,8 @@ def cmd_import(args) -> int:
         return 1
     try:
         bundle = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        sys.stdout.write(f"备份文件读不了（不是合法 JSON）：{exc}\n")
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        sys.stdout.write(f"备份文件读不了（不是合法 JSON 或无法读取）：{exc}\n")
         return 1
     if args.replace and not args.yes:
         sys.stdout.write(
@@ -1265,7 +1392,10 @@ def cmd_doctor(args) -> int:
     sys.stdout.write(f"数据目录：{home}\n")
     sys.stdout.write(f"数据库：{db.db_path()}（存在={db.db_path().exists()}）\n")
     s = MemoryStore(conn).stats()
-    sys.stdout.write(f"记忆：{s['active']} 条，容量 {s['capacity']}，回收站 {s['trashed']}\n")
+    sys.stdout.write(
+        f"记忆：热库有效 {s['live_active']} / 容量 {s['capacity']}"
+        f"（含历史链 {s['active']}），冷归档 {s['archived']}，回收站 {s['trashed']}\n"
+    )
     st = policy.staged_stats(conn)
     staged_desc = (
         f"{st['items']} 条 / {st['sessions']} 个会话"
@@ -1347,7 +1477,11 @@ def cmd_doctor(args) -> int:
             f"       快淡出的 {len(faded)} 条（分数已到地板 0.35～0.45）："
             f"最重要的那条是 [{faded[0]['importance']}] {faded[0]['content'][:32]}…\n"
         )
-    sys.stdout.write("       账本晋级：ownmem upgrade --dry-run　｜　注入预算：ownmem budget\n")
+    stale_n = len(housekeep.stale_archive_candidates(conn))
+    sys.stdout.write(
+        f"       可安全冷沉降的过时流水：{stale_n} 条（ownmem tidy 看整理体检，ownmem tidy --apply 自动沉降）\n"
+    )
+    sys.stdout.write("       账本晋级：ownmem upgrade --dry-run　｜　注入预算：ownmem budget　｜　热库容量：ownmem capacity\n")
 
     # 写入判重只管「新的能不能进」，历史欠账得靠体检兜底。这里只报数，
     # 原文与裁决建议交给 ownmem duplicates，别把 doctor 撑成一屏长报告。
@@ -1434,8 +1568,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"ownmem {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def add_common(sp, session=True):
-        sp.add_argument("--agent", default="cli", help="调用方标识，写入审计用")
+    def add_common(sp, session=True, agent=True):
+        # agent=False 用于只读命令：--agent 在那里没有任何作用，留着只会让
+        # 用户以为过滤生效了（例如 audit --agent claude 仍返回全部记录）。
+        if agent:
+            sp.add_argument("--agent", default="cli", help="调用方标识，写入审计用")
         if session:
             sp.add_argument("--session", default="", help="会话 ID")
 
@@ -1551,15 +1688,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--full", action="store_true")
     sp.add_argument("--superseded", action="store_true",
                     help="连已被取代的旧结论一起搜（考古用，默认不出现）")
+    sp.add_argument("--archived", action="store_true",
+                    help="同时检索冷归档（archived）历史记忆")
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_search)
 
     sp = sub.add_parser("list", help="列出记忆")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--source", default="")
     sp.add_argument("--agent-filter", default="", dest="agent_filter")
-    sp.add_argument("--importance", default="")
+    sp.add_argument("--importance", default="", choices=[""] + list(VALID_IMPORTANCE))
     sp.add_argument("--kind", default="", choices=[""] + list(VALID_KINDS))
     sp.add_argument("--category", choices=categories.LABELS, default="")
     sp.add_argument("--project", default="")
@@ -1567,7 +1706,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_list)
 
     sp = sub.add_parser("show", help="查看单条（含取代链与复发记录）")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("id")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_show)
@@ -1593,24 +1732,60 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_link)
 
     sp = sub.add_parser("chain", help="看一条记忆的取代链（推翻了谁 / 又被谁推翻）")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("id")
     sp.add_argument("--at", help="显示指定日期生效的历史版本 YYYY-MM-DD")
     sp.set_defaults(func=cmd_chain)
 
     sp = sub.add_parser("upgrade", help="把反复被用到的过程账晋级为结论账")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--min-hits", type=int, default=5, dest="min_hits")
     sp.add_argument("--min-sessions", type=int, default=3, dest="min_sessions")
     sp.add_argument("--dry-run", action="store_true", dest="dry_run", help="只看不改")
     sp.set_defaults(func=cmd_promote_kind)
 
     sp = sub.add_parser("budget", help="查看/调整每轮注入预算（字数）")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--recall", type=int, default=None, help="相关记忆的字符预算")
     sp.add_argument("--always", type=int, default=None, help="常驻规则的字符预算")
     sp.add_argument("--reset", action="store_true", help="恢复默认")
     sp.set_defaults(func=cmd_budget)
+
+    sp = sub.add_parser("capacity", help="查看/调整热库有效记忆容量上限（超限自动冷归档）")
+    add_common(sp, session=False, agent=False)
+    sp.add_argument("limit", nargs="?", type=int, default=None, help="热库上限条数（默认 2000）")
+    sp.add_argument("--reset", action="store_true", help="恢复默认上限")
+    sp.set_defaults(func=cmd_capacity)
+
+    sp = sub.add_parser("archive", help="将记忆移入冷归档（不删除，不占热库配额）")
+    add_common(sp, session=False)
+    sp.add_argument("id", nargs="+")
+    sp.add_argument("--reason", default="", help="归档原因（写入审计日志）")
+    sp.set_defaults(func=cmd_archive)
+
+    sp = sub.add_parser("unarchive", help="将冷归档记忆回温至热库")
+    add_common(sp, session=False)
+    sp.add_argument("id", nargs="+")
+    sp.set_defaults(func=cmd_unarchive)
+
+    sp = sub.add_parser("archived", help="查看冷归档记忆")
+    add_common(sp, session=False, agent=False)
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--project", default="")
+    sp.add_argument("--category", choices=categories.LABELS, default="")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_archived)
+
+    sp = sub.add_parser("tidy", help="整理体检与自动冷沉降（默认只报告，加 --apply 才执行）")
+    add_common(sp, session=False)
+    sp.add_argument("--days", type=int, default=30, help="过时流水天数阈值（默认 30）")
+    sp.add_argument("--max-hits", type=int, default=2, dest="max_hits", help="最大命中次数阈值（默认 2）")
+    sp.add_argument("--min-chars", type=int, default=900, dest="min_chars", help="超长条目字数阈值（默认 900）")
+    sp.add_argument("--project", default="")
+    sp.add_argument("--limit", type=int, default=10)
+    sp.add_argument("--apply", action="store_true", help="真正将安全候选沉降到冷归档（绝不删除）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_tidy)
 
     sp = sub.add_parser("delete", help="删除（进回收站）")
     add_common(sp, session=False)
@@ -1623,7 +1798,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_restore)
 
     sp = sub.add_parser("trash", help="查看回收站")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--limit", type=int, default=50)
     sp.set_defaults(func=cmd_trash)
 
@@ -1645,7 +1820,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ids", default="")
     sp.add_argument("--category", choices=categories.LABELS, default="", help="保存时覆盖分类")
     sp.add_argument("--content", action="append", default=[])
-    sp.add_argument("--importance", default="normal")
+    sp.add_argument("--importance", default="normal", choices=list(VALID_IMPORTANCE))
     sp.set_defaults(func=cmd_promote)
 
     sp = sub.add_parser("discard", help="丢弃待定区条目")
@@ -1662,7 +1837,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_staged_prune)
 
     sp = sub.add_parser("audit", help="审计流水")
-    add_common(sp)
+    add_common(sp, agent=False)
     sp.add_argument("--limit", type=int, default=40)
     sp.add_argument("--agent-filter", default="", dest="agent_filter")
     sp.add_argument("--json", action="store_true")
@@ -1674,7 +1849,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_receipt)
 
     sp = sub.add_parser("sessions", help="会话列表")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--limit", type=int, default=20)
     sp.set_defaults(func=cmd_sessions)
 
@@ -1721,6 +1896,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_digest)
 
     sp = sub.add_parser("mcp", help="启动 MCP server（stdio）")
+    sp.add_argument("--http", action="store_true", help="已移除：stdio 是唯一支持的传输方式")
     sp.set_defaults(func=cmd_mcp)
 
     sp = sub.add_parser("ui", help="启动 Web 审计台")
@@ -1741,7 +1917,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_gateway)
 
     sp = sub.add_parser("export", help="全量导出：记忆/回收站/审计/会话/沉淀/设置（--json）")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_export)
 
@@ -1757,11 +1933,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("unreached", help="僵尸记忆体检：列出怎么问都召不回来的记忆")
     sp.add_argument("--probe", default="", help="追加探测词，逗号分隔（会用\n这些词模拟真实提问来测召回）")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.set_defaults(func=cmd_unreached)
 
     sp = sub.add_parser("doctor", help="自检")
-    add_common(sp, session=False)
+    add_common(sp, session=False, agent=False)
     sp.set_defaults(func=cmd_doctor)
 
     sp = sub.add_parser("setup", help="输出客户端接入配置")

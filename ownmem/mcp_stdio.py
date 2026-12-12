@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import traceback
@@ -86,14 +87,18 @@ class StdioMCPServer:
                 "isError": True,
             }
         try:
-            text = tool.handler(**args)
-        except SessionBindingError as exc:
-            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+            # 先做参数绑定检查：这样「调用方传错参数」和「工具内部 TypeError」
+            # 不再混为一谈（后者是代码 bug，不该被包装成参数错误）。
+            inspect.signature(tool.handler).bind(**args)
         except TypeError as exc:
             return {
                 "content": [{"type": "text", "text": f"参数错误：{exc}"}],
                 "isError": True,
             }
+        try:
+            text = tool.handler(**args)
+        except SessionBindingError as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         except Exception as exc:  # 工具内部异常不该拖垮服务
             tb = traceback.format_exc().splitlines()[-3:]
             self._log(f"tool {name} failed: {exc}\n" + "\n".join(tb))
@@ -104,12 +109,16 @@ class StdioMCPServer:
         return {"content": [{"type": "text", "text": text or ""}], "isError": False}
 
     def handle(self, msg: dict) -> dict | None:
-        """处理一条消息；通知类（无 id）返回 None。"""
+        """处理一条消息；通知类（没有 id 键）返回 None。
+
+        id 为 null 的请求仍要回复：JSON-RPC 里「通知」的定义是**没有 id 成员**，
+        不是 id 恰好为 null（部分客户端会发 id:null 并等应答）。
+        """
         method = msg.get("method", "")
         msg_id = msg.get("id")
         params = msg.get("params") or {}
 
-        if msg_id is None:      # 通知：不需要回复
+        if "id" not in msg:      # 通知：不需要回复
             return None
 
         if method == "initialize":
@@ -160,20 +169,26 @@ class StdioMCPServer:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                self._log(f"忽略非 JSON 输入：{line[:120]}")
-                continue
-            try:
-                response = self.handle(msg)
-            except Exception as exc:  # 兜底：绝不让一行坏输入杀死服务
-                self._log(f"handle failed: {exc}")
-                if isinstance(msg, dict) and msg.get("id") is not None:
-                    response = {
-                        "jsonrpc": "2.0",
-                        "id": msg["id"],
-                        "error": {"code": -32603, "message": str(exc)},
-                    }
+                self._log(f"非 JSON 输入：{line[:120]}")
+                response = {"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32700, "message": "Parse error"}}
+            else:
+                if not isinstance(msg, dict):
+                    response = {"jsonrpc": "2.0", "id": None,
+                                "error": {"code": -32600, "message": "Invalid Request"}}
                 else:
-                    response = None
+                    try:
+                        response = self.handle(msg)
+                    except Exception as exc:  # 兜底：绝不让一行坏输入杀死服务
+                        self._log(f"handle failed: {exc}")
+                        if "id" in msg:
+                            response = {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {"code": -32603, "message": str(exc)},
+                            }
+                        else:
+                            response = None
             if response is not None:
                 # ensure_ascii=True：协议输出永远是纯 ASCII，任何 locale 下都安全
                 stdout.write(json.dumps(response, ensure_ascii=True) + "\n")

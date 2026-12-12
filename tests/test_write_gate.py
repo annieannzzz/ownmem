@@ -16,7 +16,7 @@ import tempfile
 OWNMEM_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, OWNMEM_ROOT)
 
-from ownmem.core import audit, db, sessions  # noqa: E402
+from ownmem.core import db, sessions  # noqa: E402
 from ownmem.core import triage  # noqa: E402
 from ownmem.core.store import MemoryStore  # noqa: E402
 from ownmem.gateway import policy  # noqa: E402

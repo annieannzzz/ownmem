@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ownmem"
-version = "0.9.1"
+# 版本单一来源：ownmem/__init__.py 的 __version__（发布时只改一处）
+dynamic = ["version"]
 description = "OwnMem — 你的 agent 的记忆，归你。可审计、可隐身、可抹除的 agent 记忆控制层"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +30,17 @@ ownmem-mcp = "ownmem.mcp_server:main"
 [tool.setuptools.packages.find]
 include = ["ownmem*"]
 
+[tool.setuptools.dynamic]
+version = {attr = "ownmem.__version__"}
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# 只开「一定是 bug」的规则：未定义名、未使用导入/变量、语法错误。
+# 风格问题不设卡，避免为了过 lint 大改存量代码。
+select = ["E9", "F"]

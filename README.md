@@ -326,18 +326,18 @@ codex mcp get ownmem
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ownmem session-end"
+          }
+        ]
+      }
     ]
-  },
-  "SessionEnd": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "ownmem session-end"
-        }
-      ]
-    }
-  ]
+  }
 }
 ```
 
@@ -432,6 +432,7 @@ ownmem ui                                # 打开 Web 审计台（127.0.0.1:8787
 ownmem add "..."  --auto                 # 自动提炼模式：先过质量闸门，存疑的进待定区
 ownmem triage "这段要不要记"              # 干跑闸门，看会被怎么裁决（不写库）
 ownmem edit m_xxx "改写后的内容"          # 就地改写，不留平行副本
+ownmem retag m_xxx --project atlas        # 改记忆的项目归属（带审计；常驻规则需 --force）
 ownmem supersede m_xxx "新的结论"         # 推翻一条旧结论（旧条作废但保留，可追溯）
 ownmem link <旧id> <新id>                 # 两条已存在的记忆挂取代链（不写新条、不删数据）
 ownmem duplicates                         # 存量重复体检：找出库里长得差不多的记忆（只报告）
@@ -444,6 +445,12 @@ ownmem upgrade --dry-run                  # 治理：哪些过程账够格升为
 ownmem budget                             # 看/调每轮注入预算（--recall / --always）
 ownmem doctor                             # 体检：注意力健康 + 治理健康
 ownmem unreached                          # 僵尸记忆体检：怎么问都召不回来的那些
+ownmem trash                              # 回收站（delete 进去的都在这儿）
+ownmem restore m_xxx                      # 从回收站恢复
+ownmem sessions                           # 会话列表（每场的模式 / 项目 / 最近活动）
+ownmem export --json > backup.json        # 全量导出（记忆/审计/会话/沉淀/设置）
+ownmem import backup.json                # 合并导入；--replace --yes 整本还原
+ownmem backup                             # SQLite 在线快照（不用停服务）
 ```
 
 **追溯与召回词。** `ownmem supersede <旧ID> "新结论" --evidence <来源ID> --effective-on YYYY-MM-DD` 可以给新版本附上来源和生效日期。用 `ownmem chain <ID> --at YYYY-MM-DD` 查历史版本。编辑条目时可添加 `alias:双环境切换|blue green deploy` 标签支持项目自己的术语；候选依然按会话模式、项目和预算筛选。`python tests/test_recall_benchmark.py` 可以复跑合成检索基线。

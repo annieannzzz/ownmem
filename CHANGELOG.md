@@ -2,9 +2,29 @@
 
 All notable changes are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-12
+
+### 三态冷热分层与 AI 定期整理
+
+- 新增三态生命周期：`active`（热库）/ `archived`（冷归档）/ `trashed`（回收站）。满库自动沉降进冷归档，不再把正常记忆扔进回收站（回收站只保留手动删除）。
+- 热库默认容量从 500 提升至 2000，支持 `ownmem capacity [N|--reset]` 动态调整；已被取代的历史链（`superseded_by != ''`）不再占用热库容量配额。
+- 修复满库「写入即死」问题：`add()` 强制排除刚写入的自身条目，并增加 14 天新写入保护期；写入同项目近 4 小时相近 `progress`/`process` 进度时给出 `supersedes` 接链提示。
+- 新增自动整理与 AI 维护体检模块 `core/housekeep.py`：提供 `ownmem tidy [--apply]`、`ownmem archive/unarchive/archived`、MCP 工具 `housekeep_report` / `archive_memory` / `unarchive_memory` 及 WebUI 对应 API，支持安全冷沉降过时流水、检出碎片簇与超长条目（永不硬删、永不动 `always` 红线、全审计留痕）。
+- 检索与备份全面支持冷归档：`search_memory` / `ownmem search --archived` 可按需检索冷库；`full_export` / `import_bundle` 支持 `archived` 完整备份并向后兼容旧备份；`wipe` 同步覆盖冷归档不留死角。
+
+### 2026-12 代码审查修复
 
 - 首页增加跨 Agent 交接示例。`ownmem demo` 打开合成交接回执，`ownmem demo --terminal` 在终端显示交接上下文。
+- 修复：满库时 `restore` 恢复的条目会立刻被再次淘汰；`add --project global` 未归一为全局；踩坑复发记在已作废旧条而不是取代链链头。
+- 修复：纯 MCP 会话每轮重复注入「上次进度」；被白纸/双断拦下的 MCP 读取被记成正常查询。
+- 修复：嵌套事务改用 SAVEPOINT（内层失败只回滚内层）；旧版程序打开新版数据库时不再把 schema 版本写回降级；审计表新增 `memory_id` 索引。
+- 修复：网关请求体无上限、无 socket 超时导致停机可能卡住；网关与审计台共用单实例锁。
+- 修复：审计台逐轮召回的 metadata 数值字段未转义（导入恶意备份可造成存储型 XSS）；审计筛选的旧响应会覆盖新结果。
+- 修复：CLI `answer-first` 缺少阶段校验；`link --agent` 未写入审计；`delete/restore/wipe/promote/discard` 失败仍返回 0；手动 `search` 不再记成召回轮次。
+- 修复：MCP stdio 对非法 JSON 返回 -32700、`id: null` 不再被当作通知、参数错误与工具内部 TypeError 分开处理。
+- 修复：README 与 Claude Code 文档里的 `SessionEnd` hook 位置错误（放在顶层会静默不生效）；更新过期的交接文档和接入说明。
+- 测试：测试输出改为 GBK 安全的 ASCII 标记；新增本轮回归测试；基准测试同时检查「错误注入」。
+- 构建：版本号单一来源；CI 覆盖 Python 3.14 并加入 ruff；pytest 配置去掉只有 pytest-asyncio 认识的选项。
 
 ## [0.9.1] - 2026-12-06
 
@@ -22,13 +42,16 @@ All notable changes are documented here. Format follows [Keep a Changelog](https
 
 ## [0.8.0]
 
+> 0.8.0 未在本仓库打过 tag（历史被压缩进初始提交）。以下是当时的开发期记录，
+> 其中个别条目实际随 0.9.0 发布，按版本升级时请以 0.9.0/0.9.1 的说明为准。
+
 ### 会话隔离和审计
 
 - Hook 与 MCP 按客户端实例对齐。网关使用稳定会话 ID，身份未知时转发原请求。网关审计失败时回滚账目并转发原始字节。
 - 待定区改用稳定编号，丢弃及过期清理同步移除关联摘录。旧库升级时清除无法关联的暂存和拦截正文摘录。隐身与双断会话跳过沉淀。
 - 审计台提供逐轮召回和只读预览，记录条目、来源、命中原因与字数开销。会话回执分别记录注入轮次、MCP 查询和读取条目。
 - 记忆支持来源引用、生效日期和历史版本查询。沉淀可追溯到来源条目，永久删除会清理引用和关联审计。
-- 增加 `alias:` 术语、本地候选索引和中英文合成评测。`ownmem setup` 输出客户端配置，`ownmem demo` 启动临时演示库。推送版本标签后，GitHub 工作流构建并发布 wheel 和源码包。
+- 增加 `alias:` 术语、本地候选索引和中英文合成评测。推送版本标签后，GitHub 工作流构建并发布 wheel 和源码包。
 
 ### Added
 
